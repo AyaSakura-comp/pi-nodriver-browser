@@ -37,13 +37,16 @@ const WANTS_DEPTH = /詳細|詳情|細節|深入|深度|展開|仔細|完整介�
 const PICKS_ITEM = /<quoted_selection>|這個|這家|這間|這場|這款|這項|這什麼|那個|那家|那場|第\s*[一二三四五六七八九十\d]+\s*(?:個|項|點|家|間|場|款|天)|怎麼去|交通|票價|門票|價格|評價/i;
 
 // piweb (the web front end, ~/src/piweb) draws a ```map block as one map with a numbered pin
-// per line, the way [[image: …]] markers become pictures. Only the Pi processes piweb starts
-// carry PIWEB_CHANNEL_JID, so Discord and the CLI never get the ask. It goes in the line that
+// per line, the way [[image: …]] markers become pictures; piscord (Discord) posts it as a map
+// picture with buttons that move it (2026-11-28). Only the Pi processes they start carry
+// PIWEB_CHANNEL_JID (piweb) or a PIWEB_REPLY_GUIDANCE that asks for the block (both), so the
+// CLI never gets the ask. It goes in the line that
 // closes the evidence, read last: in Pi's system prompt alone it lost to the closing rules
 // here (Life, 2026-11-28, 「民雄附近哪裡有觀光工廠」: street addresses, no map; then
 // 「不能只用 extension 的 prompt guide 他就好了嗎？像是圖片也是啊」).
-const PIWEB_MAP_RULE = " If the answer names places someone can go to, put a ```map block right before your closing line listing every one of them, one per line as `name | address`: the venue's own name, then its street address when the evidence gives one, else the name alone; Piweb draws it as a map.";
-const placeMapRule = () => (process.env.PIWEB_CHANNEL_JID ? PIWEB_MAP_RULE : "");
+const PIWEB_MAP_RULE = " If the answer names places someone can go to, put a ```map block right before your closing line listing every one of them, one per line as `name | address`: the venue's own name, then its street address when the evidence gives one, else the name alone; it is drawn as a map.";
+const drawsMaps = () => Boolean(process.env.PIWEB_CHANNEL_JID || process.env.PIWEB_REPLY_GUIDANCE?.includes("`map`"));
+const placeMapRule = () => (drawsMaps() ? PIWEB_MAP_RULE : "");
 
 // Models (especially with little thinking) often write last year into queries for
 // "tomorrow"/"this week"; stale years return last year's pages. A year in the past five

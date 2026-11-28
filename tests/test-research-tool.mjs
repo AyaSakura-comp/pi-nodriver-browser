@@ -209,12 +209,14 @@ test('the user question closes the packet; a picked item or a request for detail
  assert.equal(answer(), 'depth', 'a yes to the offer to search more goes deeper');
 });
 
-test('in piweb the closing line also asks for a ```map block, as it asks for [[image: …]] markers', async () => {
+test('in piweb and Discord the closing line also asks for a ```map block, as it asks for [[image: …]] markers', async () => {
  // Life, 2026-11-28: 「民雄附近哪裡有觀光工廠」 came back with street addresses and no map; the
  // ask sat only in Pi's system prompt, and the closing rules read after it won.
  const {worker, research, ask} = await setup({user: ''});
  worker.packet = 'Full evidence';
  const saved = process.env.PIWEB_CHANNEL_JID;
+ const savedGuidance = process.env.PIWEB_REPLY_GUIDANCE;
+ delete process.env.PIWEB_REPLY_GUIDANCE;
  try {
   process.env.PIWEB_CHANNEL_JID = 'web:life';
   await ask('[Web user: web]\n民雄附近哪裡有觀光工廠');
@@ -225,10 +227,20 @@ test('in piweb the closing line also asks for a ```map block, as it asks for [[i
   assert.match((await research('c2')).content[0].text, /\nAnswer it now, in depth: [^\n]*```map block[^\n]*\n$/, 'in depth too');
   delete process.env.PIWEB_CHANNEL_JID;
   await ask('[Web user: web]\n民雄附近哪裡有觀光工廠');
-  assert.doesNotMatch((await research('c3')).content[0].text, /```map/, 'Discord and the CLI cannot draw it: no ask');
+  assert.doesNotMatch((await research('c3')).content[0].text, /```map/, 'the CLI cannot draw it: no ask');
+  // piscord (Discord) has no channel jid of piweb's, but asks for the block in
+  // PIWEB_REPLY_GUIDANCE and posts it as a map picture (2026-11-28).
+  process.env.PIWEB_REPLY_GUIDANCE = 'Places on a map: … a fenced code block whose language is `map` …';
+  await ask('民雄附近哪裡有觀光工廠');
+  assert.match((await research('c4')).content[0].text, /```map block[^\n]*\n$/, 'Discord draws it: the ask is there');
+  process.env.PIWEB_REPLY_GUIDANCE = 'Answer in Traditional Chinese.';
+  await ask('民雄附近哪裡有觀光工廠');
+  assert.doesNotMatch((await research('c5')).content[0].text, /```map/, 'guidance without the map block: no ask');
  } finally {
   if (saved === undefined) delete process.env.PIWEB_CHANNEL_JID;
   else process.env.PIWEB_CHANNEL_JID = saved;
+  if (savedGuidance === undefined) delete process.env.PIWEB_REPLY_GUIDANCE;
+  else process.env.PIWEB_REPLY_GUIDANCE = savedGuidance;
  }
 });
 
