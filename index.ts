@@ -36,6 +36,15 @@ const IMAGE_TASK_LOOKUPS = new Set(["crawl", "fetch_image", "fetch_images", "bro
 const WANTS_DEPTH = /詳細|詳情|細節|深入|深度|展開|仔細|完整介紹|多說|多講|說明一下|介紹一下|in depth|more detail|tell me more|elaborate/i;
 const PICKS_ITEM = /<quoted_selection>|這個|這家|這間|這場|這款|這項|這什麼|那個|那家|那場|第\s*[一二三四五六七八九十\d]+\s*(?:個|項|點|家|間|場|款|天)|怎麼去|交通|票價|門票|價格|評價/i;
 
+// piweb (the web front end, ~/src/piweb) draws a ```map block as one map with a numbered pin
+// per line, the way [[image: …]] markers become pictures. Only the Pi processes piweb starts
+// carry PIWEB_CHANNEL_JID, so Discord and the CLI never get the ask. It goes in the line that
+// closes the evidence, read last: in Pi's system prompt alone it lost to the closing rules
+// here (Life, 2026-11-28, 「民雄附近哪裡有觀光工廠」: street addresses, no map; then
+// 「不能只用 extension 的 prompt guide 他就好了嗎？像是圖片也是啊」).
+const PIWEB_MAP_RULE = " If the answer names places someone can go to, put a ```map block right before your closing line listing every one of them, one per line as `name | address`: the venue's own name, then its street address when the evidence gives one, else the name alone; Piweb draws it as a map.";
+const placeMapRule = () => (process.env.PIWEB_CHANNEL_JID ? PIWEB_MAP_RULE : "");
+
 // Models (especially with little thinking) often write last year into queries for
 // "tomorrow"/"this week"; stale years return last year's pages. A year in the past five
 // years is moved to the current year unless the user named that year or asked about the past.
@@ -361,7 +370,7 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
         if (response.fullEvidenceDelivered && turn.asked) text += `\nThe user's question: «${turn.asked.slice(-600)}»\n` + (turn.depth
           ? "Answer it now, in depth: direct answer in the first sentence; then every concrete detail of the item asked about plus the 2-3 things the user needs next; "
           : "Answer it now, breadth first: direct answer in the first sentence; then every distinct on-topic item in one or two lines each (時間、地點、費用 or the key fact + 一句亮點), no deep dive into any single item; end by naming 1-3 items to expand and asking which one; ") +
-          "a [來源](URL) link right after every key fact; nothing off-topic, nothing said twice. If the evidence is about a different product or company than the one asked, say so.\n";
+          "a [來源](URL) link right after every key fact; nothing off-topic, nothing said twice. If the evidence is about a different product or company than the one asked, say so." + placeMapRule() + "\n";
         const { text: _packet, ...details } = response;
         delivered = true;
         return { content: [{ type: "text" as const, text }], details: { ...details, estimatedInputTokens, ...(prefill && { prefill: prefill.stats() }) } };
