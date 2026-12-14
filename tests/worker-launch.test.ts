@@ -186,6 +186,26 @@ test('research progress frames reach only their job and never settle the request
   const reply = await client.research(research, 's1', new AbortController().signal, (prefix) => seen.push(prefix));
   assert.equal(reply.text, 'complete');
   assert.deepEqual(seen, ['mine']);
+  client.disconnect();
+  await worker.close();
+});
+
+test('activity frames of the job go to their own callback, and are optional', async () => {
+  const worker = await fakeWorker((request, reply) => {
+    const jobId = request.research.jobId;
+    reply({ id: request.id, type: 'progress', phase: 'activity', jobId: 'other', done: false, searches: [], pages: [] });
+    reply({ id: request.id, type: 'progress', phase: 'activity', jobId, done: false, searches: [], pages: [{ url: 'https://a.example/', title: 'a', state: 'loading' }] });
+    reply({ id: request.id, type: 'progress', phase: 'evidence', jobId, prefix: 'mine' });
+    reply({ id: request.id, ok: true, type: 'result', action: 'research', jobId, text: 'complete' });
+  });
+  const client = new WorkerClient(worker.path);
+  const seen: string[] = [];
+  const activity: any[] = [];
+  await client.research(research, 's1', new AbortController().signal, (prefix) => seen.push(prefix), (frame) => activity.push(frame));
+  assert.deepEqual(seen, ['mine']);
+  assert.deepEqual(activity.map((frame) => frame.pages), [[{ url: 'https://a.example/', title: 'a', state: 'loading' }]]);
+  const reply = await client.research({ ...research, jobId: 'job-2' }, 's1', new AbortController().signal, (prefix) => seen.push(prefix));
+  assert.equal(reply.text, 'complete', 'a caller that does not show activity ignores it');
   assert.deepEqual(worker.received[0], { id: 1, command: 'research', sessionId: 's1', research });
   client.disconnect();
   await worker.close();

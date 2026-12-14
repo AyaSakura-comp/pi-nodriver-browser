@@ -188,15 +188,16 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
 
         async def send(frame):
             self.frames.append(frame)
-            if frame['type'] == 'progress' and '1200' in frame['prefix']:
+            if frame['phase'] == 'evidence' and '1200' in frame['prefix']:
                 first_progress.set()
         self.send = send
         conn, job = self.start(service(crawl_one=crawl_one), fourget, clock={'iso': '2026-09-28T23:30:00Z', 'timezone': 'Asia/Taipei'})
         try:
             await asyncio.wait_for(first_progress.wait(), 3)
             self.assertFalse(job.done(), 'progress overlaps a page still in flight')
-            prefixes = [f['prefix'] for f in self.frames if f['type'] == 'progress']
-            self.assertTrue(all(f['jobId'] == 'job' and f['id'] == 1 and f['phase'] == 'evidence' for f in self.frames))
+            prefixes = [f['prefix'] for f in self.frames if f['phase'] == 'evidence']
+            self.assertTrue(all(f['type'] == 'progress' and f['jobId'] == 'job' and f['id'] == 1
+                                and f['phase'] in ('evidence', 'activity') for f in self.frames))
             self.assertTrue(prefixes[0].startswith('Today: 2026-09-29 (週二)'), 'every prefix starts with the local date line')
             self.assertIn('Top search results', prefixes[0], 'top snippets are committed at search time')
             self.assertTrue(all(b.startswith(a) for a, b in zip(prefixes, prefixes[1:])), 'later prefixes only append')
@@ -207,6 +208,81 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('1190', result['text'])
         self.assertEqual(result['status'], 'collected')
         self.assertEqual(result['reason'], 'searches_done')
+
+    def activity(self):
+        return [f for f in self.frames if f['phase'] == 'activity']
+
+    async def test_activity_frames_name_each_search_and_page_while_they_run(self):
+        loading, release = asyncio.Event(), asyncio.Event()
+
+        async def fourget(query):
+            return rows('https://a.example/1', 'https://b.example/2', 'https://c.example/3')
+
+        async def crawl_one(url, *args, **kwargs):
+            if url.endswith('/2'):
+                return dict(ok=False, text='', error='HTTP 500')
+            if url.endswith('/3'):
+                await release.wait()
+            return dict(ok=True, text='台積電 收盤價 1200 元')
+
+        async def send(frame):
+            self.frames.append(frame)
+            if frame['phase'] == 'activity' and [p['state'] for p in frame['pages']] == ['ok', 'failed', 'loading']:
+                loading.set()
+        self.send = send
+        with patch.object(jobs, 'ACTIVITY_INTERVAL', 0.01):
+            _, job = self.start(service(crawl_one=crawl_one), fourget)
+            try:
+                await asyncio.wait_for(loading.wait(), 3)
+                self.assertFalse(job.done(), 'the snapshot arrives while a page is still loading')
+            finally:
+                release.set()
+            await asyncio.wait_for(job, 5)
+        first, last = self.activity()[0], self.activity()[-1]
+        self.assertTrue(all(f['type'] == 'progress' and f['jobId'] == 'job' and f['id'] == 1 for f in self.activity()))
+        self.assertEqual(first['searches'], [dict(query='台積電 收盤價', engine='4get', state='running', results=0)])
+        self.assertEqual((first['pages'], first['done']), ([], False))
+        self.assertEqual(last['searches'], [dict(query='台積電 收盤價', engine='4get', state='done', results=3)])
+        self.assertEqual(last['pages'], [dict(url='https://a.example/1', title='title https://a.example/1', state='ok'),
+                                         dict(url='https://b.example/2', title='title https://b.example/2', state='failed'),
+                                         dict(url='https://c.example/3', title='title https://c.example/3', state='ok')])
+        self.assertTrue(last['done'])
+        self.assertEqual([f['done'] for f in self.activity()[:-1]], [False] * (len(self.activity()) - 1))
+
+    async def test_activity_marks_failed_searches_and_pages_dropped_at_the_deadline(self):
+        release = asyncio.Event()
+
+        async def fourget(query):
+            if query == 'broken':
+                raise OSError('secret-token-MUST-NOT-APPEAR')
+            return rows('https://example.com/fast', 'https://example.com/slow')
+
+        async def crawl_one(url, *args, **kwargs):
+            if url.endswith('slow'):
+                await release.wait()
+            return dict(ok=True, text=f'台積電 收盤價 1200 元 {url}')
+        await self.research(service(crawl_one=crawl_one), fourget, queries=['台積電 收盤價', 'broken'],
+                            deadlineMs=500, imageWaitMs=0)
+        release.set()
+        last = self.activity()[-1]
+        self.assertEqual([(s['query'], s['state']) for s in last['searches']], [('台積電 收盤價', 'done'), ('broken', 'failed')])
+        self.assertEqual([(p['url'], p['state']) for p in last['pages']],
+                         [('https://example.com/fast', 'ok'), ('https://example.com/slow', 'dropped')])
+        self.assertNotIn('secret-token', repr(self.activity()))
+
+    async def test_activity_frames_are_spaced_and_never_delay_the_job(self):
+        async def fourget(query):
+            return rows(*(f'https://example.com/{i}' for i in range(5)))
+
+        async def send(frame):
+            if frame['phase'] == 'activity' and not frame['done']:
+                raise OSError('socket closed')   # best effort: a lost frame changes nothing
+            self.frames.append(frame)
+        self.send = send
+        result = await self.research(service(), fourget)
+        self.assertEqual(result['status'], 'collected')
+        self.assertEqual(len(self.activity()), 1, 'only the last snapshot got through')
+        self.assertEqual([p['state'] for p in self.activity()[0]['pages']], ['ok'] * 5)
 
     async def test_unicode_line_separators_in_page_text_survive(self):
         async def crawl_one(url, *args, **kwargs):

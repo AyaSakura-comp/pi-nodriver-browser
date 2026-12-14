@@ -2,9 +2,11 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, keyText, truncateHead, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { Text } from "@earendil-works/pi-tui";
 import registerBrowserIntent from "./browser-intent-tool.ts";
+import { activityMessage, activityView, siteLines, type ResearchView } from "./research-activity.ts";
 import { SOCKET, WorkerClient, startWorker } from "./worker-launch.ts";
 
 const MAX_BATCH_IMAGE_BYTES = 40 * 1024 * 1024;
@@ -129,6 +131,9 @@ interface Job {
   done: Promise<Record<string, any>>;
   prefix: string;       // evidence committed so far
   listener?: (prefix: string) => void;
+  startedAt: number;
+  view?: ResearchView;  // the searches and pages so far, for display
+  viewer?: (view: ResearchView) => void;
   abort: AbortController;
   adopted: boolean;
   timer?: ReturnType<typeof setTimeout>;
@@ -222,13 +227,19 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
   const jobs = new Map<string, Job>();
   const startResearch = (sid: string, callId: string, queries: string[], streaming: boolean): Job => {
     const turn = turnOf(sid);
-    const job: Job = { id: randomUUID(), callId, done: Promise.resolve({}), prefix: "", abort: new AbortController(), adopted: false };
+    const job: Job = { id: randomUUID(), callId, done: Promise.resolve({}), prefix: "", startedAt: Date.now(),
+      abort: new AbortController(), adopted: false };
     job.done = worker.research({
       jobId: job.id, question: turn.asked.slice(0, 4000) || queries.join(" ; "), queries, clock: hostClock(),
       answer: turn.depth ? "depth" : "breadth", crawlConcurrency: 32, crawlWordBudget: 20000, ...(streaming && { streaming }),
     }, sid, job.abort.signal, (prefix) => {
       job.prefix = prefix;
       job.listener?.(prefix);
+    }, (frame) => {
+      const view = activityView(frame);
+      if (!view) return;
+      job.view = view;
+      job.viewer?.(view);
     });
     job.done.catch(() => {});
     jobs.set(sid, job);
@@ -319,6 +330,18 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
       q3: Type.String({ minLength: 1, maxLength: 80, description: "keyword query 3, a different angle" }),
       q4: Type.String({ minLength: 1, maxLength: 80, description: "keyword query 4, a different angle" }),
     }),
+    // Pi's terminal UI: the sites being read (each with its state, redrawn on every update) above
+    // the evidence, which keeps Pi's own preview: ten lines until the row is expanded.
+    renderResult(result, { expanded }, theme) {
+      const view = (result.details as { research?: ResearchView } | undefined)?.research;
+      const sites = view ? siteLines(view, (state, text) => theme.fg(
+        state === "loading" ? "accent" : state === "ok" ? "success" : state === "count" ? "toolTitle" : "error", text)) : [];
+      const lines = result.content.filter((c) => c.type === "text").map((c) => c.text).join("\n").split("\n");
+      const preview = expanded ? lines : lines.slice(0, 10);
+      const more = lines.length - preview.length;
+      return new Text([...sites, ...(lines.join("").trim() ? preview.map((line) => theme.fg("toolOutput", line)) : []),
+        ...(more > 0 ? [theme.fg("muted", `... (${more} more lines, ${keyText("app.tools.expand")} to expand)`)] : [])].join("\n"), 0, 0);
+    },
     async execute(callId, params, signal, onUpdate, ctx) {
       const sid = sessionId(ctx);
       let job = jobs.get(sid);
@@ -329,6 +352,14 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
       let committed = "";
       let shown = "";
       let delivered = false;
+      // Status lives in details: update text must stay a prefix of the result. `research` (the sites
+      // so far) rides on every update once there is one, so a viewer never loses it to an evidence update.
+      let view: ResearchView | undefined;
+      const said = { pages: 0, done: false };
+      const update = (status: string, message?: string) => onUpdate?.({
+        content: shown ? [{ type: "text", text: shown }] : [],
+        details: { jobId: job!.id, status, ...(view && { research: view }), ...(message && { message }) },
+      });
       const onPrefix = (prefix: string) => {
         if (prefill) {
           if (!prefix.startsWith(committed)) prefill.cancel("prefix_rewritten");
@@ -336,7 +367,11 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
         }
         if (prefix.length <= shown.length) return;
         shown = prefix;
-        onUpdate?.({ content: [{ type: "text", text: prefix }], details: { jobId: job!.id, status: "evidence" } });
+        update("evidence");
+      };
+      const onView = (next: ResearchView) => {
+        view = next;
+        update(next.done ? "crawled" : "crawling", activityMessage(next, said, Date.now() - job!.startedAt));
       };
       try {
         const asked = turnOf(sid).asked;
@@ -344,11 +379,12 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
           .filter((q) => q.trim()).map((q) => currentYearQuery(q, asked)), false);
         job.adopted = true;
         clearTimeout(job.timer);
-        // Status lives in details: update text must stay a prefix of the result.
-        onUpdate?.({ content: [], details: { jobId: job.id, status: "running" } });
-        // A job started while the call was written: replay its evidence so far, then follow it live.
+        update("running");
+        // A job started while the call was written: replay its evidence and its sites so far, then follow it live.
         job.listener = onPrefix;
         if (job.prefix) onPrefix(job.prefix);
+        job.viewer = onView;
+        if (job.view) onView(job.view);
         const cancel = job.abort;
         if (signal?.aborted) cancel.abort();
         signal?.addEventListener("abort", () => cancel.abort(), { once: true });
@@ -376,7 +412,8 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
           "a [來源](URL) link right after every key fact; nothing off-topic, nothing said twice. If the evidence is about a different product or company than the one asked, say so." + placeMapRule() + "\n";
         const { text: _packet, ...details } = response;
         delivered = true;
-        return { content: [{ type: "text" as const, text }], details: { ...details, estimatedInputTokens, ...(prefill && { prefill: prefill.stats() }) } };
+        return { content: [{ type: "text" as const, text }],
+          details: { ...details, estimatedInputTokens, ...(view && { research: view }), ...(prefill && { prefill: prefill.stats() }) } };
       } finally {
         if (jobs.get(sid) === job) jobs.delete(sid);
         if (!delivered) prefill?.cancel(signal?.aborted ? "aborted" : "research_failed");

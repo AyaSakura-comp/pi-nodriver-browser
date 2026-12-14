@@ -23,6 +23,7 @@ from .providers import fourget, google, resolve_google_redirect  # worker.py imp
 
 ENGINES = ('4get', '4get', '4get', 'google')  # engine of query index 0..3 (q1..q4)
 MAX_SEARCHES = 8       # per job, however many queries a client streams in
+ACTIVITY_INTERVAL = 0.2  # seconds between two activity frames of a job
 TOP_PER_QUERY = 5      # crawl each query's first 5 new results; pages beyond them mostly missed the timeout
 FETCH_TIMEOUT = 3.0    # per-page load deadline, as for interactive crawl
 TASK_TIMEOUT = 30.0    # any one search or crawl, including a browser relaunch
@@ -210,6 +211,9 @@ class Job:
         self.authority = {}  # exact URL a search engine returned -> [{taskId, provider}]
         self.sources = {}    # url_key -> {'id', 'url', 'title'}
         self.queue, self.order = [], itertools.count()  # crawl queue: (position in its query, arrival, source)
+        # What the caller shows while the job runs (activity frames): every search and every page
+        # opened, in the order they started, each with its state.
+        self.searches, self.pages, self.noted = [], [], asyncio.Event()
         self.tasks, self.crawling = set(), 0
         self.words, self.reason, self.collected, self.done = 0, None, False, False
         self.errors = []
@@ -239,7 +243,7 @@ class Job:
         with self.journal_path.open('w', encoding='utf-8') as self.journal:
             probe = asyncio.create_task(self.service.ensure_browser())
             probe.add_done_callback(lambda task: task.cancelled() or task.exception())
-            sender = asyncio.create_task(self._send_progress())
+            senders = [asyncio.create_task(self._send_progress()), asyncio.create_task(self._send_activity())]
             if self.lead:
                 self.changed.set()   # the leading rules go out (and get prefilled) before any search returns
             timer = asyncio.get_running_loop().call_later(self.deadline / 1000, self._expire) if self.deadline else None
@@ -249,7 +253,10 @@ class Job:
                         self._start_search(*self.wanted.pop(0))
                     while self.queue and self.crawling < self.concurrency and not self.reason:
                         self.crawling += 1
-                        self._spawn(self._crawl(heapq.heappop(self.queue)[2]))
+                        source = heapq.heappop(self.queue)[2]
+                        self.pages.append(page := dict(url=source['url'], title=source['title'], state='loading'))
+                        self.noted.set()
+                        self._spawn(self._crawl(source, page))
                     # Past the deadline the searches and pages still loading are dropped (_stop cancels them).
                     if self.expired or (not self.tasks and (self.reason or not self.open)):
                         break
@@ -259,7 +266,7 @@ class Job:
             finally:
                 if timer:
                     timer.cancel()
-                await self._stop(sender)
+                await self._stop(senders)
 
     def _expire(self, reason='deadline_reached'):
         self.expired = True
@@ -289,7 +296,9 @@ class Job:
             return
         self.searched[key] = attempt = f'q{len(self.searched) + 1}'
         self.passages.queries.append(query)
-        self._spawn(self._search(attempt, engine, query))
+        self.searches.append(search := dict(query=query, engine=engine, state='running', results=0))
+        self.noted.set()
+        self._spawn(self._search(attempt, engine, query, search))
 
     async def _results(self, engine, query):
         if engine == '4get':
@@ -297,17 +306,21 @@ class Job:
         await self.service.ensure_browser(max_age=PROBE_MAX_AGE)
         return await google(self.service, self.owner, query)
 
-    async def _search(self, attempt, engine, query):
+    async def _search(self, attempt, engine, query, search):
         try:
             results = await asyncio.wait_for(self._results(engine, query), TASK_TIMEOUT)
         except TimeoutError:
             self.errors.append('search:callback_timeout')
+            self._seen(search, 'failed')
             return
         except Exception as error:  # the class name only: messages can carry transport details
             self.errors.append(f'search:{type(error).__name__}')
+            self._seen(search, 'failed')
             return
         if self.done:
             return  # a late result never grants crawl authority
+        search['results'] = len(results)
+        self._seen(search, 'done')
         new, rows_seen = [], []
         for title, url, description in results:
             self.authority.setdefault(url, []).append({'taskId': attempt, 'provider': engine})
@@ -325,16 +338,21 @@ class Job:
         for position, source in enumerate(new[:TOP_PER_QUERY]):
             heapq.heappush(self.queue, (position, next(self.order), source))
 
-    async def _crawl(self, source):
+    async def _crawl(self, source, page):
         try:
             try:
                 result = await asyncio.wait_for(self._load(source['url']), TASK_TIMEOUT)
             except Exception:
                 result = {}
             if not self.done:  # a late page is never recorded
-                self._page(source, result)
+                self._seen(page, 'ok' if self._page(source, result) else 'failed')
         finally:
             self.crawling -= 1
+
+    def _seen(self, item, state):
+        if not self.done:
+            item['state'] = state
+            self.noted.set()
 
     async def _load(self, url):
         async def crawl():
@@ -374,6 +392,7 @@ class Job:
         if self.passages.add(source['id'], source['title'], source['url'], text if ok else ''):
             self.changed.set()
             self._check_full()
+        return ok
 
     def _record(self, **record):
         line = json.dumps(record, ensure_ascii=False) + '\n'
@@ -400,10 +419,34 @@ class Job:
             except Exception:
                 pass  # best effort: the final packet carries everything
 
+    def _activity(self, done=False):
+        return dict(type='progress', id=self.request_id, jobId=self.id, phase='activity', done=done,
+                    searches=[dict(search) for search in self.searches], pages=[dict(page) for page in self.pages])
+
+    async def _send_activity(self):
+        # Display only, and best effort like the evidence frames: a snapshot of every search and
+        # page, sent when one starts or ends, a few times a second at most.
+        while True:
+            await self.noted.wait()
+            self.noted.clear()
+            try:
+                await self.conn.send(self._activity())
+            except Exception:
+                pass
+            await asyncio.sleep(ACTIVITY_INTERVAL)
+
     async def _deliver(self):
         # Everything was committed (and prefilled) while crawling: from here on only the
         # images still downloading and the closing rules follow the last prefix.
         self.done = True
+        # The last snapshot goes out before the wait for images: what did not finish was dropped.
+        for item in (*self.searches, *self.pages):
+            if item['state'] in ('running', 'loading'):
+                item['state'] = 'dropped'
+        try:
+            await self.conn.send(self._activity(done=True))
+        except Exception:
+            pass
         packet = self.date_line + '\n' + self.lead + self.passages.text
         await self.images.settle(self.image_wait)
         packet += self.images.section(self.passages.delivered)
@@ -424,11 +467,11 @@ class Job:
                                'The immutable artifact is preserved for recovery, not a successful one-turn handoff.')
         return result
 
-    async def _stop(self, sender):
+    async def _stop(self, senders):
         """Stop what still runs and close the job's tabs; another cancel cannot interrupt this."""
         self.done = True
         self.images.cancel()
-        work = [*self.tasks, sender]
+        work = [*self.tasks, *senders]
         for task in work:
             task.cancel()
 

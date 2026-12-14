@@ -7,6 +7,7 @@ import { createJiti } from '/home/chihmin/src/pi-agent/node_modules/jiti/lib/jit
 
 const jiti = createJiti(import.meta.url, { moduleCache: false, alias: {
   '@earendil-works/pi-coding-agent': '/home/chihmin/src/pi-agent/packages/coding-agent/dist/index.js',
+  '@earendil-works/pi-tui': '/home/chihmin/src/pi-agent/packages/tui/dist/index.js',
   'typebox': '/home/chihmin/src/pi-agent/node_modules/typebox/build/index.mjs',
 } });
 

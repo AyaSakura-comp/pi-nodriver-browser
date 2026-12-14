@@ -74,6 +74,35 @@ stays valid, and nothing is added after the crawl.
 Every change sends a progress frame `{type: "progress", id, jobId, phase: "evidence",
 prefix}`; `prefix` is the local date line plus everything committed so far.
 
+## What the job is doing, for display (`phase: "activity"`)
+
+A second kind of progress frame tells viewers which sites are being read. It never
+reaches the model and nothing waits for it.
+
+```
+{type: "progress", id, jobId, phase: "activity", done,
+ searches: [{query, engine, state: "running"|"done"|"failed"|"dropped", results}],
+ pages:    [{url, title, state: "loading"|"ok"|"failed"|"dropped"}]}
+```
+
+Each frame is the whole picture so far: every search and every page opened, in the
+order they started. One is sent when a search or page starts or ends, at most every
+0.2 s (`ACTIVITY_INTERVAL`), and a last one (`done: true`) before the wait for images;
+what had not finished by then is `dropped`. A lost frame changes nothing.
+
+`research-activity.ts` turns a frame into what the tool's updates carry
+(`tool_execution_update`, `partialResult.details`):
+
+| field | content | read by |
+| --- | --- | --- |
+| `research` | `{done, searches: {done, total}, pages: [{host, state}]}` (hosts only), on every update once there is one, and on the result | piweb: one moving line of sites under the call |
+| `message` | a step line when new pages opened (`1.9s 🌐 讀 a.example、b.example`) and one at the end (`5.2s ✅ 讀完 14/15 個網站（4 個搜尋）`) | piscord's step log; any viewer of `details.message` |
+
+The update's text is still the evidence shown so far, so it stays a prefix of the
+result. Pi's own terminal UI draws the same sites above the evidence preview
+(`renderResult` of the research tool). A job that started while the call was still
+being written replays its latest frame when the call runs.
+
 ## Images (`images.py`)
 
 Each crawled page offers its image candidates (extracted by the crawler). Up to 2 per

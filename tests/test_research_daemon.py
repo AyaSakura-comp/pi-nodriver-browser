@@ -69,7 +69,10 @@ class ResearchDaemonTests(unittest.IsolatedAsyncioTestCase):
                 frames = []
                 while (frame := await read()).get('type') == 'progress':
                     frames.append(frame)
-                self.assertTrue(frames and all(f['id'] == 2 and f['phase'] == 'evidence' for f in frames))
+                self.assertTrue(all(f['id'] == 2 and f['phase'] in ('evidence', 'activity') for f in frames))
+                self.assertTrue(frames[-1]['phase'] == 'activity' and frames[-1]['done'], 'the last snapshot precedes the reply')
+                frames = [f for f in frames if f['phase'] == 'evidence']
+                self.assertTrue(frames)
                 self.assertTrue(frame['ok'])
                 self.assertEqual((frame['id'], frame['action'], frame['jobId']), (2, 'research', 'job'))
                 self.assertTrue(frame['fullEvidenceDelivered'])

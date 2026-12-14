@@ -266,11 +266,17 @@ export class WorkerClient {
     }
   }
 
-  /** One research job; its evidence frames go to onEvidence. No replay: a lost reply may already have used its searches. */
-  research(params: ResearchParams, sessionId: string, signal: AbortSignal, onEvidence: (prefix: string) => void) {
+  /**
+   * One research job; its evidence frames go to onEvidence and its activity frames (the searches and
+   * pages so far, for display) to onActivity. No replay: a lost reply may already have used its searches.
+   */
+  research(params: ResearchParams, sessionId: string, signal: AbortSignal, onEvidence: (prefix: string) => void,
+    onActivity?: (activity: Record<string, unknown>) => void) {
     this.sessions.add(sessionId);
     return this.send("research", sessionId, signal, params, (frame) => {
-      if (frame.phase === "evidence" && frame.jobId === params.jobId && typeof frame.prefix === "string") onEvidence(frame.prefix);
+      if (frame.jobId !== params.jobId) return;
+      if (frame.phase === "evidence" && typeof frame.prefix === "string") onEvidence(frame.prefix);
+      else if (frame.phase === "activity") onActivity?.(frame);
     });
   }
 

@@ -9,10 +9,12 @@ const QUERIES = {q1: 'q1', q2: 'q2', q3: 'q3', q4: 'q4'};
 function fakeWorker() {
  const worker = {
   calls: [], added: [], cleaned: [], prefixes: [], packet: 'stable prefix\nfooter', fail: false,
-  async research(params, sessionId, signal, onEvidence) {
+  async research(params, sessionId, signal, onEvidence, onActivity) {
    worker.calls.push({params, sessionId, signal});
    await new Promise(setImmediate);  // frames arrive after the request, as on the socket
-   for (const prefix of worker.prefixes) onEvidence(prefix);
+   // `frames` mixes activity snapshots (objects) and evidence prefixes (strings), in arrival order.
+   for (const frame of worker.frames ?? worker.prefixes) typeof frame === 'string' ? onEvidence(frame) : onActivity(frame);
+   await worker.hold;
    if (worker.fail) throw new Error('research_failed');
    return {id: 1, ok: true, type: 'result', action: 'research', jobId: params.jobId, status: 'collected',
     fullEvidenceDelivered: true, text: worker.packet};
@@ -61,6 +63,92 @@ test('evidence streams as cumulative updates and the result extends the last one
  assert.equal(result.details.status, 'collected');
  assert.equal(result.details.prefill, undefined);
  await research('call-2');  // no onUpdate callback: nothing is sent
+});
+
+const page = (host, state) => ({url: `https://www.${host}/a/b?c=1`, title: `title ${host}`, state});
+const activity = (pages, {done = false, searches = [['q1', 'done'], ['q2', 'running']]} = {}) => ({
+ type: 'progress', phase: 'activity', done, pages,
+ searches: searches.map(([query, state]) => ({query, engine: '4get', state, results: state === 'done' ? 5 : 0})),
+});
+
+test('the sites being read ride on every update, with a step line when new ones open', async () => {
+ const {worker, research} = await setup();
+ worker.frames = [
+  activity([]),
+  activity([page('a.example', 'loading'), page('b.example', 'loading')]),
+  'Today: 2026-01-01',
+  activity([page('a.example', 'ok'), page('b.example', 'loading')]),
+  activity([page('a.example', 'ok'), page('b.example', 'failed'), page('c.example', 'loading')]),
+  'Today: 2026-01-01\n[s1] evidence',
+  activity([page('a.example', 'ok'), page('b.example', 'failed'), page('c.example', 'dropped')],
+   {done: true, searches: [['q1', 'done'], ['q2', 'done']]}),
+ ];
+ worker.packet = 'Today: 2026-01-01\n[s1] evidence\nfooter';
+ const updates = [];
+ const result = await research('call-1', QUERIES, (update) => updates.push(update));
+ assert.deepEqual(updates.map((u) => u.details.status),
+  ['running', 'crawling', 'crawling', 'evidence', 'crawling', 'crawling', 'evidence', 'crawled']);
+ const texts = updates.map((u) => u.content.map((c) => c.text).join(''));
+ assert.deepEqual(texts, ['', '', '', 'Today: 2026-01-01', 'Today: 2026-01-01', 'Today: 2026-01-01',
+  'Today: 2026-01-01\n[s1] evidence', 'Today: 2026-01-01\n[s1] evidence'], 'a sites update keeps the evidence text shown so far');
+ assert.ok(texts.every((text) => result.content[0].text.startsWith(text)), 'every update stays a prefix of the result');
+ assert.equal(updates[0].details.research, undefined);
+ assert.deepEqual(updates[2].details.research, {done: false, searches: {done: 1, total: 2},
+  pages: [{host: 'a.example', state: 'loading'}, {host: 'b.example', state: 'loading'}]}, 'hosts only: no path, no www.');
+ assert.deepEqual(updates[3].details.research, updates[2].details.research, 'an evidence update carries the sites too');
+ const messages = updates.map((u) => u.details.message?.replace(/^\d+\.\ds /, ''));
+ assert.deepEqual(messages, [undefined, undefined, '🌐 讀 a.example、b.example', undefined, undefined, '🌐 讀 c.example',
+  undefined, '✅ 讀完 1/3 個網站（2 個搜尋）'], 'one line per batch of new sites and one at the end');
+ assert.match(updates[2].details.message, /^\d+\.\ds 🌐/, 'a step line starts with the seconds since the job began');
+ assert.deepEqual(result.details.research, updates.at(-1).details.research, 'the result keeps the last snapshot');
+ assert.equal(result.details.message, undefined);
+});
+
+test('sites found while the call was still being written are shown as soon as it runs', async () => {
+ const {worker, research, stream, tools} = await setup();
+ let release;
+ worker.hold = new Promise((resolve) => { release = resolve; });
+ worker.frames = [activity([page('early.example', 'loading')])];
+ await stream('{"q1": "first query", "q2');
+ await new Promise((resolve) => setTimeout(resolve, 5));   // the job runs and reports before execute()
+ const updates = [];
+ const running = tools.get('research').execute('tc-1', QUERIES, undefined, (update) => updates.push(update),
+  {getContextUsage: () => ({tokens: 1000, contextWindow: 200000}), sessionManager: {getSessionId: () => 'owner', getBranch: () => []}});
+ await new Promise((resolve) => setTimeout(resolve, 5));
+ assert.deepEqual(updates.map((u) => u.details.status), ['running', 'crawling']);
+ assert.deepEqual(updates[1].details.research.pages, [{host: 'early.example', state: 'loading'}]);
+ release();
+ await running;
+});
+
+test('frames that are not an activity snapshot are ignored', async () => {
+ const {worker, research} = await setup();
+ worker.frames = [{type: 'progress', phase: 'activity'}, {phase: 'activity', searches: [], pages: 'x'}, 'stable'];
+ const updates = [];
+ await research('call-1', QUERIES, (update) => updates.push(update));
+ assert.deepEqual(updates.map((u) => u.details.status), ['running', 'evidence']);
+ assert.equal(updates[1].details.research, undefined);
+});
+
+test("Pi's terminal shows the sites above the evidence preview", async () => {
+ const {tools} = await setup();
+ const theme = {fg: (color, text) => `<${color}>${text}</>`};
+ const render = (result, expanded = false) => tools.get('research').renderResult(result, {expanded, isPartial: true}, theme, {}).render(200).map((l) => l.trimEnd());
+ const research = {done: false, searches: {done: 1, total: 4},
+  pages: [{host: 'a.example', state: 'ok'}, {host: 'b.example', state: 'loading'}, {host: 'c.example', state: 'failed'}]};
+ assert.deepEqual(render({content: [], details: {research}}), [
+  '<toolTitle>🌐 讀網站 2/3 · 搜尋 1/4</>',
+  '<success>✓ a.example</>  <accent>… b.example</>  <error>✗ c.example</>',
+ ]);
+ const text = Array.from({length: 12}, (_, i) => `line ${i + 1}`).join('\n');
+ const done = {...research, done: true, pages: research.pages.map((p) => ({...p, state: p.state === 'loading' ? 'ok' : p.state}))};
+ const folded = render({content: [{type: 'text', text}], details: {research: done}});
+ assert.equal(folded[0], '<toolTitle>🌐 讀了 2/3 個網站 · 4 個搜尋</>');
+ assert.equal(folded.length, 2 + 10 + 1, 'ten lines of evidence, then how many more');
+ assert.match(folded.at(-1), /2 more lines/);
+ assert.equal(render({content: [{type: 'text', text}], details: {research: done}}, true).length, 2 + 12);
+ assert.deepEqual(render({content: [{type: 'text', text: 'only text'}], details: {}}), ['<toolOutput>only text</>'],
+  'a result without sites (an older worker) is the plain preview');
 });
 
 test('the research request carries exactly the declared fields', async () => {
