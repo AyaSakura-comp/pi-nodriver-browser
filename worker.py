@@ -68,7 +68,9 @@ CHALLENGE_MARKERS = ('just a moment', 'attention required', 'verify you are huma
 CHALLENGE_TITLE = re.compile(r'just a moment|請稍候|attention required|checking your browser|one more step', re.I)
 GOOGLE_BLOCK_MARKERS = ('unusual traffic', 'before you continue to google', 'verify you are human')
 PAGE_COMMANDS = {'open', 'snapshot', 'click', 'type', 'select', 'press', 'scroll', 'back', 'get', 'screenshot',
-                 'upload', 'crawl', 'google-search'}
+                 'upload', 'crawl', 'google-search', 'settle'}
+# With --early these answer at the page's first quiet look; 'settle' then gives the end of the wait.
+EARLY_COMMANDS = {'open', 'click', 'type', 'select', 'press', 'back'}
 INCOMING = DOWNLOADS / '_incoming'   # downloads land here under their id until an action claims them
 UPLOAD_MAX_BYTES = 2_000_000_000
 # Retried once on a relaunched Chrome: they only read pages.
@@ -199,6 +201,7 @@ class SessionState:
         self.ref_base = 0  # the highest element ref used: refs stay unique over the session's pages
         self.last_url = None
         self.last_used = time.monotonic()
+        self.settling = None  # (task, first look's result, action): the wait an --early command left running
 
 
 class BrowserService:
@@ -357,10 +360,22 @@ class BrowserService:
         state = self.sessions.get(session_id)
         if not state:
             return 0
+        await self._drop_settling(state)
         tabs, state.stack = state.stack, []
         for tab in tabs:
             await tab.close()
         return len(tabs)
+
+    async def _drop_settling(self, state, *, finish=False):
+        """The wait an --early command left running: let it end (finish) or cancel it; its result is not used."""
+        pending, state.settling = state.settling, None
+        if pending is None:
+            return
+        task = pending[0]
+        if not finish:
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
 
     def _new_popup(self, opener_id, since):
         """The tab an action opened: one this tab opened, else a new web page nobody here
@@ -505,7 +520,7 @@ class BrowserService:
         return True, (f'It opened no file chooser and the page has no file field; dropped {names} onto it. '
                       'Check that the page shows the file.')
 
-    async def _settle_after_action(self, session_id, tab, started, before):
+    async def _settle_after_action(self, session_id, tab, started, before, first=None):
         """After a click/submit/key: adopt a popup it opened, or wait for what it started on
         the page. `before` is the page's ready_state() from before the action: a page that
         shows no difference from it within a second (and opened nothing) is taken as is.
@@ -513,7 +528,8 @@ class BrowserService:
         state = self.sessions[session_id]
         note = ''
         popup = lambda: self._new_popup(tab.target_id, started)
-        await tab.wait_ready(8, quiet=0.5, react=(before, 1.0), stop=popup, data_since=started, **SETTLE)
+        await tab.wait_ready(8, quiet=0.5, react=(before, 1.0), stop=popup, data_since=started,
+                             first=first, first_since=started, **SETTLE)
         opened = popup()
         if opened is not None:
             tab = await Tab.attach(self.browser, opened['targetId'])
@@ -530,13 +546,15 @@ class BrowserService:
         await self.wait_out_loading(tab)
         return tab, note
 
-    async def page_result(self, session_id, tab, *, action, note='', notes=(), files=()):
+    async def page_result(self, session_id, tab, *, action, note='', notes=(), files=(), peek=False):
         status = await tab.http_status()
         state = self.sessions[session_id]
         snap = await tab.snapshot(base=state.ref_base)
         state.ref_base = max(state.ref_base, snap.get('lastRef') or 0)
         state.last_url = snap.get('url') or state.last_url
-        dialogs, tab.dialogs = tab.dialogs, []
+        dialogs = list(tab.dialogs)
+        if not peek:
+            tab.dialogs = []
         dialogs = [dialog + (' (to answer OK, do the action again with "dialog":"ok")' if dialog.endswith('answered Cancel') else '')
                    for dialog in dialogs]
         note = ' '.join(filter(None, [note, *notes]))
@@ -596,6 +614,15 @@ class BrowserService:
             return await self.crawl_command(command[len('crawl'):], session_id)
         if action == 'google-search':
             return await self.google_search_command(command[len('google-search'):], session_id)
+        early = action in EARLY_COMMANDS and bool(args) and args[-1] == '--early'
+        if early:
+            args = args[:-1]
+        state = self.sessions.get(session_id)
+        if action == 'settle':
+            return await self._settle_command(session_id, state)
+        if state is not None and state.settling is not None:
+            # The wait of the last action is still running: this command acts on the page it ends on.
+            await self._drop_settling(state, finish=True)
         if action == 'open':
             url = args[0]
             if not re.match(r'^(https?|about|file|data):', url, re.I):
@@ -605,13 +632,15 @@ class BrowserService:
             outside = await self._outside_before()
             started = time.monotonic()
             await tab.goto(url)
-            await tab.wait_ready(10, quiet=0.6, **SETTLE)
-            if not await self.wait_out_challenge(tab):
-                await self.wait_out_loading(tab)
-            notes, files = await self._outside_after(session_id, tab, started, outside)
-            return await self.page_result(session_id, tab, action='open', notes=notes, files=files)
+
+            async def rest(first):
+                await tab.wait_ready(10, quiet=0.6, first=first, first_since=started, **SETTLE)
+                if not await self.wait_out_challenge(tab):
+                    await self.wait_out_loading(tab)
+                notes, files = await self._outside_after(session_id, tab, started, outside)
+                return tab, '', notes, files
+            return await self._answer(session_id, tab, rest, action='open', early=early)
         tab = await self.session_tab(session_id)
-        note = ''
         if action == 'get':
             return {'action': 'get', 'text': await tab.eval(GET_SCRIPTS[args[0] if args else 'text'], timeout=15) or ''}
         if action == 'screenshot':
@@ -628,12 +657,17 @@ class BrowserService:
         tab.accept_dialogs = acts and '--ok' in args
         args = [arg for arg in args if arg != '--ok'] if acts else args
         outside = await self._outside_before() if acts else None
-        first, started, notes, files = tab, time.monotonic(), [], []
+        acted, started = tab, time.monotonic()
+        said = ''   # what is known about the action before its wait: a first look says it too
+        # Each action does its part now; `wait(first)` is the wait for what it started on the
+        # page and gives (the tab the session is on then, a note about the action).
         if action == 'click':
             method = await tab.click_ref(args[0])
-            tab, note = await self._settle_after_action(session_id, tab, started, before)
-            if method == 'js':
-                note = (note + ' ' if note else '') + '(element was covered or hidden; clicked it directly)'
+            said = '(element was covered or hidden; clicked it directly)' if method == 'js' else ''
+
+            async def wait(first):
+                current, note = await self._settle_after_action(session_id, tab, started, before, first)
+                return current, ' '.join(filter(None, [note, said]))
         elif action == 'upload':
             ref, paths = args[0], [str(Path(path).expanduser()) for path in args[1:]]
             if not paths:
@@ -643,43 +677,118 @@ class BrowserService:
                     raise PageError(f'no such file: {path}')
                 if Path(path).stat().st_size > UPLOAD_MAX_BYTES:
                     raise PageError(f'{path} is larger than 2 GB')
-            done, note = await self._upload(tab, ref, paths)
+            done, uploaded = await self._upload(tab, ref, paths)
             log_event('upload', done=done, files=len(paths), session=session_id)
-            tab, more = await self._settle_after_action(session_id, tab, started, before)
-            note = ' '.join(filter(None, [note, more]))
+
+            async def wait(first):
+                current, more = await self._settle_after_action(session_id, tab, started, before)
+                return current, ' '.join(filter(None, [uploaded, more]))
         elif action == 'type':
             submit = '--submit' in args
             ref, text = [arg for arg in args if arg != '--submit']
             await tab.type_ref(ref, text, submit=submit)
-            if submit:
-                tab, note = await self._settle_after_action(session_id, tab, started, before)
-            else:
+
+            async def wait(first):
+                if submit:
+                    return await self._settle_after_action(session_id, tab, started, before, first)
                 # A suggestion list may open: wait for it to stand, or 0.4 s when nothing shows.
+                # (No first look: a list that opens does so after it; 3 of 7 on one form were set aside.)
                 await tab.wait_ready(2, quiet=0.2, react=(before, 0.4))
+                return tab, ''
         elif action == 'select':
             started = time.monotonic()
-            note = f'Selected: {await tab.select_ref(args[0], args[1])}'
-            await tab.wait_ready(5, quiet=0.4, react=(before, 0.3), data_since=started, **SETTLE)
+            said = f'Selected: {await tab.select_ref(args[0], args[1])}'
+
+            async def wait(first):
+                await tab.wait_ready(5, quiet=0.4, react=(before, 0.3), data_since=started,
+                                     first=first, first_since=started, **SETTLE)
+                return tab, said
         elif action == 'press':
             await tab.press(args[0])
-            tab, note = await self._settle_after_action(session_id, tab, started, before)
+
+            async def wait(first):
+                return await self._settle_after_action(session_id, tab, started, before, first)
+        elif action == 'back' and await tab.back():
+            async def wait(first):
+                await tab.wait_ready(10, quiet=0.6, first=first, first_since=started, **SETTLE)
+                return tab, ''
         elif action == 'back':
-            if await tab.back():
-                await tab.wait_ready(10, quiet=0.6, **SETTLE)
-            else:
-                # The first page of a popup: close it and return to the tab that opened it.
-                state = self.sessions[session_id]
-                if len(state.stack) < 2:
-                    raise PageError('no page to go back to')
-                await state.stack.pop().close()
-                tab = state.stack[-1]
-                await self.browser.conn.send('Target.activateTarget', {'targetId': tab.target_id}, timeout=3)
-                note = 'Closed the tab; back on the previous one.'
-        first.accept_dialogs = False
-        if acts:
-            notes, files = await self._outside_after(session_id, first, started, outside,
-                                                     ref=args[0] if action in ('click', 'upload') else '')
-        return await self.page_result(session_id, tab, action=action, note=note, notes=notes, files=files)
+            # The first page of a popup: close it and return to the tab that opened it.
+            state = self.sessions[session_id]
+            if len(state.stack) < 2:
+                raise PageError('no page to go back to')
+            await state.stack.pop().close()
+            opener = state.stack[-1]
+            await self.browser.conn.send('Target.activateTarget', {'targetId': opener.target_id}, timeout=3)
+
+            async def wait(first):
+                return opener, 'Closed the tab; back on the previous one.'
+        else:
+            async def wait(first):
+                return tab, ''
+
+        async def rest(first):
+            try:
+                current, note = await wait(first)
+            finally:
+                acted.accept_dialogs = False
+            notes, files = [], []
+            if acts:
+                notes, files = await self._outside_after(session_id, acted, started, outside,
+                                                         ref=args[0] if action in ('click', 'upload') else '')
+            return current, note, notes, files
+        return await self._answer(session_id, tab, rest, action=action, early=early, said=said)
+
+    async def _answer(self, session_id, tab, rest, *, action, early, said=''):
+        """The command's result. `rest(first)` is the wait after the action; it gives
+        (tab, note, notes, files). Normally the result is the page once that wait has ended.
+        With early, it is the page at the wait's first quiet look, marked 'settling', while
+        the wait goes on in the background: the reader starts on the page a moment sooner
+        (the wait's last 0.3-1 s usually changes nothing) and 'settle' tells it whether the
+        page stayed the same to the end of the wait. What counts as settled is unchanged."""
+        if not early:
+            current, note, notes, files = await rest(None)
+            return await self.page_result(session_id, current, action=action, note=note, notes=notes, files=files)
+        looked = asyncio.Event()
+        task = asyncio.create_task(rest(looked.set))
+        look = asyncio.create_task(looked.wait())
+        try:
+            await asyncio.wait({task, look}, return_when=asyncio.FIRST_COMPLETED)
+            first = None
+            if not task.done():
+                with contextlib.suppress(CDPError, PageError):  # the page left between the look and its listing
+                    first = await self.page_result(session_id, tab, action=action, note=said, peek=True)
+            if first is None or task.done():
+                # The wait ended before a first look (or with it): this is the settled page.
+                current, note, notes, files = await task
+                result = await self.page_result(session_id, current, action=action, note=note, notes=notes, files=files)
+                return {**result, 'settling': False}
+        except BaseException:
+            task.cancel()
+            raise
+        finally:
+            look.cancel()
+        # (If nobody asks for the wait's end, its error is still looked at: no "never retrieved" noise.)
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        self.sessions[session_id].settling = (task, first, action)
+        return {**first, 'settling': True}
+
+    async def _settle_command(self, session_id, state):
+        """The end of the wait an --early command left running: the page as that command
+        would have given it without --early, and 'same': whether it is what the first look
+        showed (document, address, title, lines, and nothing noted outside the page)."""
+        pending = state.settling if state else None
+        if pending is None:
+            raise PageError('no wait is running in this session; take a new snapshot')
+        task, first, action = pending
+        try:
+            current, note, notes, files = await task
+        finally:
+            state.settling = None
+        result = await self.page_result(session_id, current, action=action, note=note, notes=notes, files=files)
+        same = all(result.get(key) == first.get(key)
+                   for key in ('doc', 'url', 'title', 'httpStatus', 'body', 'notes', 'files', 'truncated'))
+        return {**result, 'same': same}
 
     async def wait_out_loading(self, tab, limit=3.0):
         """A page that says it is loading is waited for: Ruten's result list stood as "載入中

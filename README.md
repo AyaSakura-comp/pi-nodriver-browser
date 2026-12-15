@@ -90,6 +90,18 @@ It is built for an inference engine with one slot whose state cannot be cut back
   to 3 s. After an action, a quiet page is waited for up to 3.5 s while an XHR/fetch to its
   own site that the action started is still out (other sites' requests are ads and
   trackers). `more` on a page with nothing new looks at it again for 1.5 s.
+- **Reading while the page settles.** The wait above and the model's reading of the page
+  ran one after the other; they now run side by side. The last action of a reply is sent
+  with `--early`: the worker answers at the wait's first quiet look (the document loaded,
+  the page the same as 0.2 s before, no request of its own out) and lets the wait run on.
+  The planner is asked at once, as a stream, and `settle` returns the page the wait ended
+  on. If that is the page the planner was shown (document, address, title, the lines it
+  was given, notes and files), its reply is used. If not, the reply is cut where it
+  stands, kept in the conversation as unused, and the planner is told what changed and
+  asked again. What counts as a settled page did not change, and no action is run on a
+  page that has not passed that wait: a step costs the longer of the wait and the model
+  call instead of their sum. See "Reading while the page settles" under History for the
+  measurements, and why a cut reply stays in the conversation.
 - **Walls.** A login or verification wall is pointed out to the model; when it is there
   again after the task tried another way in, the task ends (`TASK_NEEDS_INPUT` or
   `TASK_BLOCKED`) without another model call.
@@ -162,7 +174,12 @@ per request `{"id", "command", "sessionId", "research"?}`; replies are
 Page commands (they return the new snapshot): `open <url>`, `snapshot`, `click <ref>`,
 `type <ref> <text> [--submit]`, `select <ref> <option>`, `press <key>`,
 `upload <ref> <path>...`, `scroll down|up|top|bottom`, `back`. `--ok` on click, press,
-upload or a submitting type answers OK to a confirm box the action opens. A result's
+upload or a submitting type answers OK to a confirm box the action opens. `--early` as the
+last word of `open`, `click`, `type`, `select`, `press` or `back` answers at the wait's
+first quiet look with `settling: true` (or with the settled page and `settling: false`
+when the wait ended first, and always so after typing without `--submit`); `settle` then
+gives the page the wait ended on and `same`: whether it is the page the first look showed.
+Any other page command first lets a running wait end. A result's
 `notes` say what the action did outside the page and `files` list what it saved. Others: `get text|links`, `screenshot`,
 `session-cleanup`, `crawl <urls>`, `google-search <json>`, `fetch-image <url>`,
 `browser-health`, `shutdown`, `research` and `research-add-query`.
@@ -217,3 +234,80 @@ asked for a crawl, and after research until the user asks for more).
 Before 2026-11-04 the browser was a 10,600-line nodriver worker plus a separate intent
 router service (Laya model, embeddings, judge, OmniParser vision fallback and more). It
 was replaced by this design; see git history for the old code.
+
+### Reading while the page settles (2026-12-15)
+
+A profile of one Life task (Shinkansen times, 58.6 s) put 60% of the time in the model,
+39% in the browser and 1% in the round trips between them. In the browser part, the wait
+after every action ran before the model was asked and the model's reading of the page ran
+after it: two things that do not depend on each other, one after the other.
+
+What a first look would see (16 public sites, 63 actions, the page looked at every
+0.1 s; typing without Enter left out):
+
+- The waits took 119.3 s; the pages had reached their final state by 72.6 s.
+- A look at the first moment the document is loaded, the page is the same as 0.2 s
+  before and no request of its own is out came before the wait's end in 41 actions, and
+  showed the page the wait ended on in 38 of them, 0.40 s sooner (median).
+- Without "no request out" it is 38 of 49, without "loaded" 42 of 52, after 0.1 s
+  instead of 0.2 s 38 of 44: about 2 s more to gain, for two to four times as many looks
+  at a page that is still filling in.
+- After typing without Enter a suggestion list opens later than any such look (3 of 7 on
+  one form): typing is waited out as before.
+
+What the engine allows (llama.cpp server, Qwen4, a state that can only be resumed from a
+checkpoint, never cut back):
+
+- A request cancelled while the engine reads the prompt leaves nothing to resume.
+- An exact repeat of a prompt reads its whole last message again.
+- A reply cut after its first piece, then sent back as the assistant's message with a
+  user message after it, is resumed: 13 of 13 times the next request read 31-71 tokens
+  and took the rest from the cache.
+
+So a reply that is set aside is cut only after its first piece and stays in the
+conversation, followed by what changed. On an engine that reports no per-piece timings
+(not llama.cpp's server) the reply is left to end instead of cut, and a planner that is
+not a local engine is never asked early (a reply set aside is a request more).
+
+The update after a page that went on loading stops where a reader who had waited would
+have stopped (the first 6,000 characters of a new page): PChome's home page adds 290
+lines after its first look, and all of them as "new lines" was 10,000 characters of
+offers in the conversation.
+
+Measured on 16 tasks on public sites, each version twice, turn about (32 runs each,
+Qwen4 on the llama.cpp server):
+
+| | before | after |
+| --- | --- | --- |
+| all 32 runs | 443.9 s, 155 model calls | 386.5 s, 155 model calls |
+| TASK_DONE / UNVERIFIED / other stops | 23 / 7 / 2 | 26 / 3 / 3 |
+| action to settled page, median: open, click | 1.57 s, 1.10 s | 1.51 s, 1.07 s |
+| action to the page the model reads, median: open, click | 1.57 s, 1.10 s | 1.10 s, 0.39 s |
+
+- 92 replies were asked for while a wait ran; 86 were used and 6 set aside.
+- With the 86, the wait and the model call ran side by side for 27.7 s (0.32 s each: the
+  shorter of the rest of the wait and the reply). The 6 set aside cost 3.6 s (the reply's
+  first piece came after the wait's end). Net 24.1 s: 6% of what the same runs take with
+  one after the other. That is the gain. A click that changes nothing costs its wait
+  (1.07 s) where it cost the wait and the reply (1.4 s).
+- The totals of whole runs differ by more than that from run to run: the planner takes
+  other routes and sites answer differently. The 14 pairs with the same steps came to
+  107.8 s before and 107.6 s after (median 0.16 s faster; one page load was 8 s slower),
+  13 such pairs of an earlier run to 104.0 s and 101.4 s (median 0.45 s faster).
+- A first round of the same run is left out: for two minutes, while another client used
+  the model server, six runs of the *old* version in a row got a first reply that was
+  not valid JSON (five ended TASK_FAILED). It did not happen again and was not found.
+
+Looked at and left alone:
+
+- The second a click waits for a reaction. It is most of a click that changes nothing,
+  but nothing Chrome reports says that a page has no timer left to run.
+- A leaner page listing (no brackets and quotes, refs that restart on each page): about
+  a tenth of what the model reads, 2% of the time; refs that restart make a stale ref
+  click another element instead of failing.
+- Shorter answers or evidence: the final reply is two thirds answer and a quarter
+  evidence quotes; cutting either cuts what the caller gets or what is verified.
+- A shorter action syntax: about 3 s in 179 s; the draft head already writes the JSON's
+  fixed parts quickly.
+- The engine's fixed cost of a request (85-120 ms before the first token, 62 requests in
+  16 tasks): in the model server, not here.

@@ -242,6 +242,62 @@ class WorkerLiveTests(unittest.TestCase):
         self.assertNotEqual(slow['doc'], first['doc'])
         self.ok('session-cleanup', session='chrome')
 
+    def test_first_look_while_the_wait_runs(self):
+        # --early: the result is the page at the wait's first quiet look; "settle" ends the wait.
+        first = self.ok(f'open {self.base}/chrome.html --early', session='early')
+        self.assertIn(first.get('settling'), (True, False))
+        if first['settling']:
+            settled = self.ok('settle', session='early')
+            self.assertTrue(settled['same'])
+            self.assertEqual(settled['body'], first['body'])
+        body = first['body']
+        # A click that changes nothing: the look comes 0.2 s on, the wait still takes its second.
+        started = time.monotonic()
+        look = self.ok(f"click {self.ref(body, 'button \"沒有反應的按鈕\"')} --early", session='early')
+        looked = time.monotonic() - started
+        self.assertTrue(look['settling'])
+        self.assertLess(looked, 0.8)
+        settled = self.ok('settle', session='early')
+        self.assertGreater(time.monotonic() - started, 0.95)
+        self.assertTrue(settled['same'])
+        self.assertEqual(settled['body'], body)
+        # A result that comes 0.7 s after a "loading" line: the look shows the line, the wait's
+        # end shows the result and says the page is not the one the look showed.
+        look = self.ok(f"click {self.ref(body, 'button \"查詢時刻\"')} --early", session='early')
+        self.assertTrue(look['settling'])
+        self.assertNotIn('15:11 發車 0837 次', look['body'])
+        settled = self.ok('settle', session='early')
+        self.assertFalse(settled['same'])
+        self.assertIn('15:11 發車 0837 次', settled['body'])
+        # No wait is running now.
+        self.assertIn('no wait is running', self.request('settle', session='early').get('error', ''))
+        # A command sent while a wait runs acts on the page that wait ends on.
+        look = self.ok(f"click {self.ref(body, 'button \"查詢時刻\"')} --early", session='early')
+        self.assertTrue(look['settling'])
+        self.assertIn('查詢中…', look['body'])
+        after = self.ok('snapshot', session='early')['body']
+        self.assertIn('15:11 發車 0837 次', after)
+        self.assertNotIn('查詢中…', after)
+        self.assertIn('no wait is running', self.request('settle', session='early').get('error', ''))
+        # While a request of the page's own is out there is no first look: the answer (1.5 s
+        # on) is in whatever comes back, never the emptied line from before it.
+        look = self.ok(f"click {self.ref(body, 'button \"查庫存\"')} --early", session='early')
+        self.assertIn('庫存 12 件', look['body'])
+        if look['settling']:
+            self.assertTrue(self.ok('settle', session='early')['same'])
+        # A new page: the look and the wait's end are the same document, or settle says not.
+        look = self.ok(f"click {self.ref(body, 'link \"慢的報表\"')} --early", session='early')
+        settled = self.ok('settle', session='early') if look['settling'] else look
+        self.assertIn('slow-report.html', settled['url'])
+        if look['settling']:
+            self.assertEqual(settled['same'], settled['body'] == look['body'] and settled['doc'] == look['doc'])
+        # Typing without Enter may open a list after any first look: it is waited out.
+        again = self.ok(f'open {self.base}/chrome.html', session='early')['body']
+        box = self.ref(again, r'\S+ [^\n]*placeholder="搜尋商品"')
+        typed = self.ok(f'type {box} "switch" --early', session='early')
+        self.assertIs(typed['settling'], False)
+        self.ok('session-cleanup', session='early')
+
     def test_open_dialog_is_listed_first(self):
         snap = self.ok(f'open {self.base}/modal.html', session='modal')['snapshot']
         snap = self.ok(f'click {self.ref(snap, r"button \"地區\"")}', session='modal')['snapshot']

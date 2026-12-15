@@ -12,6 +12,12 @@
  *   from any page seen in the task.
  * - The requests ask the engine to hold itself for this task between steps and to keep no
  *   session file for it (Strata's "hold"; other servers ignore the field).
+ * - The model reads a page while the page's wait is still running. An action's result comes
+ *   at the page's first quiet look ("--early"); the planner is asked at once and the rest of
+ *   the wait ("settle") runs beside the call. Its reply is used only if the page ended the
+ *   wait as the planner was shown it; otherwise the reply is set aside and the planner is
+ *   told what changed. What counts as a settled page is the same as before: a step costs
+ *   the longer of the two, not their sum (see "Reading while the page settles" below).
  *
  * Kept deliberately small: no planner/judge/embedding layers. Mechanical gates back the
  * prompt rules: irreversible clicks (buy, pay, delete, log out) need confirm=true, secrets
@@ -145,6 +151,8 @@ export interface TaskResult {
   llm_ms: number;              // model calls, wall time (includes wait_ms)
   browser_ms: number;
   wait_ms: number;             // of llm_ms: queued behind other requests on the engine
+  overlap_ms: number;          // model calls and page waits that ran side by side (counted in both llm_ms and browser_ms)
+  early: { asked: number; kept: number; redone: number };  // replies read while a page settled: asked, used, set aside
   model_calls: number;
   trace: TraceSpan[];
   planner_switched?: string;
@@ -204,6 +212,8 @@ const WALL_LIMIT_MS = 300_000;   // however long the queue: the task ends here
 const REBASE_CHARS = 160_000;    // conversation size at which earlier pages are dropped
 const LOOK_AGAIN_MS = 500;       // between looks at a page "more" found nothing new on (4 looks)
 const HOLD_SECONDS = 20;         // how long the engine waits for this task's next step (a slow page load)
+// Actions whose page is read while its wait still runs (see readWhileSettling).
+const EARLY_KINDS = new Set(["click", "type", "select", "press", "back", "google", "open"]);
 
 /** Escape raw newlines/tabs inside JSON strings: models often write a multi-line answer literally. */
 function escapeControlInStrings(json: string): string {
@@ -390,11 +400,10 @@ class PageView {
   /** Take a command's result. newDoc: another document than before (its refs and lines are all new). */
   adopt(result: Record<string, any>): { newDoc: boolean; changed: boolean } {
     // Results without the parts (an older worker) carry the page as "header\n---\nlines".
-    const body = typeof result.body === "string" ? result.body
-      : typeof result.snapshot === "string" ? result.snapshot.split("\n---\n").slice(1).join("\n---\n") : "";
+    const lines = PageView.linesOf(result);
     const doc = String(result.doc ?? result.url ?? "page");
     const newDoc = doc !== this.doc;
-    const changed = newDoc || body !== this.lines.join("\n");
+    const changed = newDoc || lines.join("\n") !== this.lines.join("\n");
     if (newDoc) this.seen = new Map();
     this.doc = doc;
     this.url = String(result.url ?? "");
@@ -402,7 +411,7 @@ class PageView {
     this.status = Number(result.httpStatus ?? 0);
     this.truncated = result.truncated === true;
     if (Array.isArray(result.notes)) this.notes.push(...result.notes.map(String));
-    this.lines = body && body !== "(no visible text)" ? body.split("\n") : [];
+    this.lines = lines;
     this.refLine = new Map();
     for (const line of this.lines) {
       const ref = line.match(/^\[(e\d+)\] /)?.[1];
@@ -421,15 +430,35 @@ class PageView {
   /** The lines the model has not been shown yet, in page order, up to `limit` characters;
    * they count as shown from now on. Lines are matched as a multiset (twelve "登記" lines are
    * twelve lines), and a line that left the page is forgotten: if it comes back it is new. */
-  take(limit: number): Part {
-    const avail = new Map(this.seen);
+  take(limit: number, upto = Infinity): Part {
+    const before = this.seen;
+    const { next, end: _end, ...part } = PageView.part(this.lines, before, limit, upto);
+    this.seen = next;
+    this.last = { seen: before, limit, part };
+    return part;
+  }
+
+  /** The last take(): what had been shown before it, and what it showed. */
+  last?: { seen: Map<string, number>; limit: number; part: Part };
+
+  /** The lines of a worker result's page. */
+  static linesOf(result: Record<string, any>): string[] {
+    const body = typeof result.body === "string" ? result.body
+      : typeof result.snapshot === "string" ? result.snapshot.split("\n---\n").slice(1).join("\n---\n") : "";
+    return body && body !== "(no visible text)" ? body.split("\n") : [];
+  }
+
+  /** What take() would show of `lines` to a reader who has seen `seen`; changes nothing.
+   * `upto`: lines after this one are left for later. `end`: the last line shown (-1: none). */
+  static part(lines: string[], seen: Map<string, number>, limit: number, upto = Infinity): Part & { next: Map<string, number>; end: number } {
+    const avail = new Map(seen);
     const next = new Map<string, number>();
     const add = (line: string) => next.set(line, (next.get(line) ?? 0) + 1);
     const unseen: number[] = [];
     let known = 0;
-    for (const count of this.seen.values()) known += count;
+    for (const count of seen.values()) known += count;
     let kept = 0;
-    this.lines.forEach((line, i) => {
+    lines.forEach((line, i) => {
       const n = avail.get(line) ?? 0;
       if (n > 0) {
         avail.set(line, n - 1);
@@ -444,18 +473,17 @@ class PageView {
     let shown = 0;
     let previous = -2;
     for (const i of unseen) {
-      const line = this.lines[i];
-      if (shown && chars + line.length + 1 > limit) break;
+      const line = lines[i];
+      if (i > upto || (shown && chars + line.length + 1 > limit)) break;
       // In an update, say where a run of new lines stands on the page.
-      if (known && i !== previous + 1 && i > 0) out.push(`  (after: ${this.lines[i - 1].slice(0, 80)})`);
+      if (known && i !== previous + 1 && i > 0) out.push(`  (after: ${lines[i - 1].slice(0, 80)})`);
       out.push(line);
       chars += line.length + 1;
       shown++;
       previous = i;
       add(line);
     }
-    this.seen = next;
-    return { text: out.join("\n"), shown, left: unseen.length - shown, gone: known - kept, first: known === 0 };
+    return { text: out.join("\n"), shown, left: unseen.length - shown, gone: known - kept, first: known === 0, next, end: previous < 0 ? -1 : previous };
   }
 
   /** How many of the page's lines the model has not been shown. */
@@ -474,34 +502,77 @@ class PageView {
   reset(): void { this.seen = new Map(); }
 }
 
-interface ChatReply { content: string; ms: number; serverMs?: number; timings?: Record<string, any> }
+interface ChatReply { content: string; ms: number; serverMs?: number; timings?: Record<string, any>; cut?: boolean }
+
+/** A reply that is read as it is written: `onPiece` gets the text so far, and `cut` ends
+ * it early (the reply then carries what was written, with cut: true, and nothing is thrown). */
+interface LiveReply { cut: AbortSignal; onPiece: (text: string, llamaCpp: boolean) => void }
 
 async function chat(llm: LlmConfig, messages: { role: string; content: string }[], holdKey: string,
-  signal: AbortSignal | undefined, timeoutMs: number): Promise<ChatReply> {
+  signal: AbortSignal | undefined, timeoutMs: number, live?: LiveReply): Promise<ChatReply> {
   const body: Record<string, unknown> = { model: llm.model, messages, max_tokens: 2000 };
+  if (live) body.stream = true;
   if (llm.local) {
     body.temperature = 0;
     body.chat_template_kwargs = { enable_thinking: false };
     // Strata: keep the engine for this task's next step, and write no session file for it.
     body.hold = { key: holdKey, seconds: HOLD_SECONDS, keep: false };
+    if (live) body.timings_per_token = true;   // llama.cpp: a cut reply still says what it read and wrote
   }
   const started = Date.now();
   const timeout = AbortSignal.timeout(timeoutMs);
-  const response = await fetch(llm.endpoint, {
-    method: "POST",
-    headers: { "content-type": "application/json", ...(llm.headers ?? {}) },
-    body: JSON.stringify(body),
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  });
-  if (!response.ok) {
-    const detail = (await response.text()).slice(0, 300);
-    throw new Error(`model HTTP ${response.status}: ${detail}`);
+  const signals = [timeout, ...(signal ? [signal] : []), ...(live ? [live.cut] : [])];
+  const reply = (content: string, timings: any, cut = false): ChatReply => {
+    const serverMs = timings && typeof timings.prompt_ms === "number" && typeof timings.predicted_ms === "number"
+      ? timings.prompt_ms + timings.predicted_ms : undefined;
+    return { content, ms: Date.now() - started, serverMs, timings, ...(cut ? { cut } : {}) };
+  };
+  let content = "";
+  let timings: Record<string, any> | undefined;
+  try {
+    const response = await fetch(llm.endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(llm.headers ?? {}) },
+      body: JSON.stringify(body),
+      signal: signals.length > 1 ? AbortSignal.any(signals) : timeout,
+    });
+    if (!response.ok) {
+      const detail = (await response.text()).slice(0, 300);
+      throw new Error(`model HTTP ${response.status}: ${detail}`);
+    }
+    if (!live || !/event-stream/.test(response.headers.get("content-type") ?? "") || !response.body) {
+      // (A server that does not stream answers with the whole reply.)
+      const data: any = await response.json();
+      return reply(String(data?.choices?.[0]?.message?.content ?? ""), data?.timings && typeof data.timings === "object" ? data.timings : undefined);
+    }
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      buffer += decoder.decode(chunk, { stream: true });
+      for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, end).trim();
+        buffer = buffer.slice(end + 1);
+        if (!line.startsWith("data:") || line.endsWith("[DONE]")) continue;
+        let data: any;
+        try {
+          data = JSON.parse(line.slice(5));
+        } catch {
+          continue;
+        }
+        if (data?.error) throw new Error(`model error: ${JSON.stringify(data.error).slice(0, 300)}`);
+        if (data?.timings && typeof data.timings === "object") timings = data.timings;
+        const piece = data?.choices?.[0]?.delta?.content;
+        if (typeof piece === "string" && piece) {
+          content += piece;
+          live.onPiece(content, timings !== undefined);   // per-piece timings: llama.cpp's server
+        }
+      }
+    }
+    return reply(content, timings);
+  } catch (error) {
+    if (live?.cut.aborted && !signal?.aborted && !timeout.aborted) return reply(content, timings, true);
+    throw error;
   }
-  const data: any = await response.json();
-  const timings = data?.timings && typeof data.timings === "object" ? data.timings : undefined;
-  const serverMs = timings && typeof timings.prompt_ms === "number" && typeof timings.predicted_ms === "number"
-    ? timings.prompt_ms + timings.predicted_ms : undefined;
-  return { content: String(data?.choices?.[0]?.message?.content ?? ""), ms: Date.now() - started, serverMs, timings };
 }
 
 /** The task is over: let the engine go (Strata's POST /v1/hold; any other server answers 404). */
@@ -547,6 +618,16 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
   let limitStep = -1;                        // ...and the step whose action it was
   let stepNow = 0;
   let confirmBox: { ref: string; state: string; question: string } | undefined;  // a confirm box that was answered Cancel
+  let overlapMs = 0;
+  const early = { asked: 0, kept: 0, redone: 0 };
+  // A worker that knows --early says so in its results ("settling"). One that does not
+  // ignores the word after open/click/select/press/back, but would take it for text after
+  // type: there it is sent only once the worker has shown it knows it.
+  let earlyKnown = false;
+  /** The page the last user message shows came from an action's first quiet look, and the
+   * page's wait is still running: what was shown, to compare with the page the wait ends on. */
+  let settling: { doc: string; url: string; title: string; status: number; outside: string; seen: Map<string, number>;
+    limit: number; text: string; gone: number; more: boolean; ref: string; stepLine: number; plain: string } | undefined;
 
   const browser = async (command: string, label: string) => {
     const t = Date.now();
@@ -560,6 +641,16 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
     }
   };
   const quote = (text: string) => JSON.stringify(text);
+  /** What a result says happened outside the page (dialogs, files): part of what the planner is shown. */
+  const outsideOf = (result: Record<string, any>) => JSON.stringify([result.notes ?? [], result.files ?? []]);
+  /** Called once the page of an --early result has been put into a user message. */
+  const noteSettling = (result: Record<string, any>, ref: string, plain: string) => {
+    const shown = view.last;
+    if (result.settling !== true || !shown) return;
+    settling = { doc: view.doc, url: view.url, title: view.title, status: view.status, outside: outsideOf(result),
+      seen: shown.seen, limit: shown.limit, text: shown.part.text, gone: shown.part.gone, more: shown.part.left > 0,
+      ref, stepLine: steps.length - 1, plain };
+  };
   const adopt = (result: Record<string, any>) => {
     const change = view.adopt(result);
     if (change.changed && view.lines.length) corpus.push(view.lines.join("\n"));
@@ -577,8 +668,8 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
   };
 
   /** The page as a block of a user message. kind: a page not shown before, an update of the same page, or its next part. */
-  const block = (kind: "page" | "update" | "more"): string => {
-    const part = view.take(kind === "page" ? FIRST_PART_CHARS : PART_CHARS);
+  const block = (kind: "page" | "update" | "more", upto?: number): string => {
+    const part = view.take(kind === "page" ? FIRST_PART_CHARS : PART_CHARS, upto);
     const notes = view.notes.splice(0);
     const end = !part.left && view.truncated ? "\n(The page goes on past what could be listed.)" : "";
     const wall = onWall()
@@ -627,7 +718,7 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
       ...(files.length ? { files } : {}),
       ...(switched ? { planner_switched: switched } : {}),
       page_excerpt: view.lines.join("\n").slice(0, 1500), elapsed_ms: Date.now() - started,
-      llm_ms: llmMs, browser_ms: browserMs, wait_ms: waitMs, model_calls: modelCalls, trace,
+      llm_ms: llmMs, browser_ms: browserMs, wait_ms: waitMs, overlap_ms: overlapMs, early, model_calls: modelCalls, trace,
       ...extra,
     };
   };
@@ -643,7 +734,7 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
   const messages: { role: string; content: string }[] = [{ role: "system", content: SYSTEM_PROMPT }];
 
   /** One model reply. While it waits (another client's request is running on the one-slot engine), say so. */
-  const ask = async (label: string): Promise<ChatReply> => {
+  const ask = async (label: string, live?: LiveReply): Promise<ChatReply> => {
     const t = Date.now();
     let told = 0;
     const timer = setInterval(() => {
@@ -656,14 +747,14 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
     try {
       held.add(llm);
       const wallLeft = WALL_LIMIT_MS - (Date.now() - started);
-      const reply = await chat(llm, messages, holdKey, signal, Math.max(5_000, Math.min(120_000, wallLeft + 5_000)));
+      const reply = await chat(llm, messages, holdKey, signal, Math.max(5_000, Math.min(120_000, wallLeft + 5_000)), live);
       const own = Math.min(reply.ms, reply.serverMs ?? reply.ms);
       llmMs += reply.ms;
       ownMs += own;
       waitMs += reply.ms - own;
       modelCalls++;
       const tm = reply.timings ?? {};
-      trace.push({ at_ms: t - started, ms: reply.ms, kind: "model", label, wait_ms: reply.ms - own,
+      trace.push({ at_ms: t - started, ms: reply.ms, kind: "model", label: reply.cut ? `${label}, cut` : label, wait_ms: reply.ms - own,
         prompt_n: tm.prompt_n, cache_n: tm.cache_n, prompt_ms: tm.prompt_ms, predicted_n: tm.predicted_n, predicted_ms: tm.predicted_ms });
       return reply;
     } catch (error) {
@@ -674,14 +765,115 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
     }
   };
 
+  /** The line that ends a user message: which step the planner's next reply is. */
+  const paceLine = (next: number) => next > MAX_STEPS ? ""
+    : next === MAX_STEPS ? `Step ${next} of ${MAX_STEPS}, the last one: reply done with what the pages so far answer, or stop.`
+    : `Step ${next} of at most ${MAX_STEPS}. Reply with JSON.`;
+
+  /** Reading while the page settles. The last user message shows the page as it was at
+   * its first quiet look. Ask the planner now and let the page's wait run to its end
+   * beside the call. Returns the reply when the wait ended on the page the planner was
+   * shown. Otherwise the reply is cut where it stands and set aside, the conversation is
+   * told what changed, and the caller asks again.
+   * The engine's state cannot be cut back, only resumed, so a reply that is set aside
+   * stays in the conversation as written: nothing is read twice (13 cut replies on the
+   * llama.cpp server: the next request read 31-71 tokens, all else from its cache). It is
+   * cut only once its first piece has come, when the engine has read the whole page: a
+   * request cancelled while it reads leaves nothing to resume. */
+  const readWhileSettling = async (step: number): Promise<string | undefined> => {
+    const shown = settling!;
+    settling = undefined;
+    early.asked++;
+    const t0 = Date.now();
+    let settledAt = t0;
+    let repliedAt = t0;
+    const waiting = browser("settle", "settle (the page's wait, beside the model call)")
+      .then((result) => result, () => undefined).finally(() => { settledAt = Date.now(); });
+    const cutter = new AbortController();
+    let written = "";
+    let resumes = false;   // the engine is known to resume a cut reply from its cache (measured on llama.cpp's server only)
+    let begun = () => undefined as void;
+    const first = new Promise<void>((resolve) => { begun = resolve; });
+    const asking = ask(`step ${step} (while the page settles)`, { cut: cutter.signal, onPiece: (text, llamaCpp) => { written = text; resumes = llamaCpp; begun(); } })
+      .then((reply) => reply.content, () => undefined).finally(() => { repliedAt = Date.now(); begun(); });
+    let final = await waiting;
+    let stood: boolean;
+    if (!final) {
+      // The wait's end is not known (worker restarted, page gone): look at the page as it is.
+      try {
+        final = await browser("snapshot", "snapshot");
+      } catch {}
+    }
+    stood = !final || final.same === true || (
+      String(final.doc ?? final.url ?? "page") === shown.doc && String(final.url ?? "") === shown.url
+      && String(final.title ?? "") === shown.title && Number(final.httpStatus ?? 0) === shown.status
+      && outsideOf(final) === shown.outside && (() => {
+        const part = PageView.part(PageView.linesOf(final), shown.seen, shown.limit);
+        return part.text === shown.text && part.gone === shown.gone && (part.left > 0) === shown.more;
+      })());
+    if (!stood) {
+      // Another engine writes its reply to the end: correct everywhere, slower for a long reply.
+      await first;
+      if (resumes) cutter.abort();
+    }
+    const said = await asking;
+    const spoke = said ?? (written || undefined);
+    signal?.throwIfAborted();
+    // The two ran side by side until the first of them ended: the budget counts that time once.
+    const beside = Math.max(0, Math.min(settledAt, repliedAt) - t0);
+    overlapMs += beside;
+    ownMs -= beside;
+    if (stood) {
+      // Lines the planner has not been shown may differ (below the part it read): take them, show nothing twice.
+      if (final && final.same !== true) {
+        adopt(final);
+        view.notes.splice(0);
+      }
+      early.kept++;
+      return said;
+    }
+    early.redone++;
+    trace.push({ at_ms: Date.now() - started, ms: 0, kind: "browser", label: `the page changed after its first look (${shown.plain.slice(0, 40)})` });
+    const urlBefore = view.url;
+    // What a reader who waited for the page would have been given of it: the update stops
+    // there too. (A page that loads 290 more lines after its first look was otherwise shown
+    // as 10,000 characters of them, where the waited-for page shows its first 6,000.)
+    const waited = PageView.part(PageView.linesOf(final!), shown.seen, shown.limit).end;
+    const change = adopt(final!);
+    const noted: string[] = Array.isArray(final!.notes) ? final!.notes.map(String) : [];
+    const box = noted.join(" ").match(/confirm: (.*?) → answered Cancel/);
+    confirmBox = box && shown.ref ? { ref: shown.ref, state: view.state(), question: box[1].slice(0, 200) } : undefined;
+    if (onWall()) wallSeen = true;
+    else if (wallSeen && view.open) offWall = true;
+    const now = change.newDoc ? view.title || shortUrl(view.url)
+      : view.url !== urlBefore ? `${view.title || shortUrl(view.url)} (${shortUrl(view.url)})` : "";
+    if (now && shown.stepLine >= 0 && steps[shown.stepLine]?.startsWith(shown.plain)) steps[shown.stepLine] = `${shown.plain} → ${now}`;
+    const lead = spoke !== undefined
+      ? "The page went on changing while you wrote that, so that reply was not used. Reply again from the page as it is now."
+      : "The page went on changing after it was listed.";
+    const told = [lead, ...(now ? [`It is now: ${now}`] : []), change.newDoc ? block("page") : block("update", waited), "", paceLine(step)].join("\n");
+    if (spoke !== undefined) {
+      messages.push({ role: "assistant", content: spoke });
+      messages.push({ role: "user", content: told });
+    } else {
+      // No reply came back to set aside: the same user message goes on.
+      const last = messages[messages.length - 1];
+      last.content = `${last.content}\n\n${told}`;
+    }
+    return undefined;
+  };
+
   try {
     let first = "(No page is open yet: open a URL, or use google.)";
     if (options.url) {
       progress(`🌐 open ${shortUrl(options.url)}`);
       try {
-        adopt(await browser(`open ${quote(options.url)}`, "open"));
+        const opened = await browser(`open ${quote(options.url)}${llm.local ? " --early" : ""}`, "open");
+        if (typeof opened.settling === "boolean") earlyKnown = true;
+        adopt(opened);
         steps.push(`open ${options.url} → ${view.title || shortUrl(view.url)}`);
         first = block("page");
+        noteSettling(opened, "", `open ${options.url}`);
       } catch (error) {
         const message = `open ${options.url} failed: ${(error as Error).message}`;
         steps.push(message);
@@ -711,6 +903,10 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
       let actions: Record<string, any>[] = [];
       let lastReply = "";
       let callError = "";
+      // A reply read while the last action's page settled, when the page stood as it was read.
+      // (None when the page changed and the reply was set aside: asked again below.)
+      if (settling) actions = parseActions((await readWhileSettling(step)) ?? "");
+      settling = undefined;
       for (let attempt = 0; attempt < 2 && !actions.length; attempt++) {
         // The correction stays in the conversation: what was sent is never changed afterwards.
         if (attempt) messages.push({ role: "user", content: `Your reply was not valid JSON actions (it began: ${JSON.stringify(lastReply.slice(0, 160))}). Reply with ONLY one JSON action object, or an array of them; write line breaks inside strings as \\n.` });
@@ -740,6 +936,7 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
       messages.push({ role: "assistant", content: JSON.stringify(actions.length === 1 ? actions[0] : actions) });
 
       const results: string[] = [];        // what this reply's actions did, for the next user message
+      let earlyResult: { result: Record<string, any>; ref: string; plain: string } | undefined;
       let shownAs: "page" | "update" | "more" = "update";
       let leftDocument = false;
       let pageTouched = false;
@@ -992,7 +1189,12 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
         }
         try {
           const url = view.url;
-          const result = await browser(command, plain.slice(0, 60));
+          // The reply's last action: its page is read while its wait runs to the end.
+          // (Only with an engine of our own: a reply that is set aside is a request more.)
+          const asksEarly = llm.local === true && index === actions.length - 1 && EARLY_KINDS.has(kind) && (kind !== "type" || earlyKnown);
+          const result = await browser(asksEarly ? `${command} --early` : command, plain.slice(0, 60));
+          if (typeof result.settling === "boolean") earlyKnown = true;
+          earlyResult = result.settling === true ? { result, ref, plain } : undefined;
           const change = adopt(result);
           const said: string[] = Array.isArray(result.notes) ? result.notes.map(String) : [];
           const box = said.join(" ").match(/confirm: (.*?) → answered Cancel/);
@@ -1061,12 +1263,11 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
       if (wallNow) wallSeen = true;
       else if (wallSeen && view.open) offWall = true;
       // What the page shows now: a new page whole, the same page as its new lines only.
-      if (shownAs !== "more" && pageTouched && view.open) results.push(block(leftDocument ? "page" : "update"));
-      const left = MAX_STEPS - step;
-      const pace = left === 0 ? "" : left === 1
-        ? `Step ${step + 1} of ${MAX_STEPS}, the last one: reply done with what the pages so far answer, or stop.`
-        : `Step ${step + 1} of at most ${MAX_STEPS}. Reply with JSON.`;
-      messages.push({ role: "user", content: `${results.join("\n")}\n\n${pace}` });
+      if (shownAs !== "more" && pageTouched && view.open) {
+        results.push(block(leftDocument ? "page" : "update"));
+        if (earlyResult) noteSettling(earlyResult.result, earlyResult.ref, earlyResult.plain);
+      }
+      messages.push({ role: "user", content: `${results.join("\n")}\n\n${paceLine(step + 1)}` });
     }
     const outOfTime = ownMs > OWN_BUDGET_MS || Date.now() - started > WALL_LIMIT_MS;
     return await finish("TASK_STOPPED", {

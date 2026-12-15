@@ -12,6 +12,7 @@ function harness(replies: string[], pages: Record<string, string>, initial = PAG
   let current = initial;
   const worker = {
     async request(command: string) {
+      command = command.replace(/ --early$/, "");  // a worker that does not know --early ignores it
       sent.push(command);
       if (command === "screenshot") return { path: "/tmp/none.jpg" };
       if (command === "get text") return { text: current };
@@ -111,6 +112,7 @@ test("a planner that cannot produce actions hands the task to the fallback plann
   const sent: string[] = [];
   const worker = {
     async request(command: string) {
+      command = command.replace(/ --early$/, "");  // a worker that does not know --early ignores it
       sent.push(command);
       if (command === "screenshot") return { path: "/tmp/none.jpg" };
       if (command === "get text") return { text: page };
@@ -164,6 +166,7 @@ test("scrolling that loads more items shows only the new lines; at the end of th
   let current = items(2);
   const worker = {
     async request(command: string) {
+      command = command.replace(/ --early$/, "");  // a worker that does not know --early ignores it
       sent.push(command);
       if (command === "screenshot") return { path: "/tmp/none.jpg" };
       if (command === "get text") return { text: current };
@@ -257,10 +260,13 @@ test("a link in the answer must be one the page links to", async () => {
  * whose every request is kept. */
 function session(replies: string[], pages: Record<string, { doc: string; body: string; url?: string; title?: string; links?: Record<string, string> }>) {
   const sent: string[] = [];
+  const raw: string[] = [];        // the commands as the agent wrote them
   const requests: any[] = [];
   let current = "";
   const worker = {
     async request(command: string) {
+      raw.push(command);
+      command = command.replace(/ --early$/, "");  // a worker that does not know --early ignores it
       sent.push(command);
       if (command === "screenshot") return { path: "/tmp/none.jpg" };
       if (command === "get text") return { text: current };
@@ -284,7 +290,7 @@ function session(replies: string[], pages: Record<string, { doc: string; body: s
     runBrowserTask({ goal, session: "t", worker, llm: { endpoint: "http://llm/v1/chat/completions", model: "m", local: true },
       url: "https://shop.example/list", lookAgainMs: 0, ...extra }).finally(() => { globalThis.fetch = realFetch; });
   const chats = () => requests.filter((r) => !r.url.endsWith("/hold"));
-  return { sent, requests, chats, run };
+  return { sent, raw, requests, chats, run };
 }
 
 test("parseActions takes one action, an array of actions, or prose around them", () => {
@@ -673,4 +679,209 @@ test("a goal that names an existing local file gets the upload action with it; o
   await without.run("查價格");
   assert.ok(!without.chats()[0].messages[1].content.includes("upload"));
   assert.ok(!without.chats()[0].messages[0].content.includes("upload"), "the planner's rules do not grow for tasks without files");
+});
+
+// ---- reading while the page settles ----------------------------------------------------
+
+type EarlyPage = { doc: string; body: string; url?: string; title?: string; settled?: { doc?: string; body: string; url?: string } };
+
+/** A worker that knows --early, and an engine that streams its replies (pieceMs between pieces). */
+function earlySession(replies: string[], pages: Record<string, EarlyPage>, pieceMs = 0, perPiece = true, settleMs = 0) {
+  const sent: string[] = [];
+  const requests: any[] = [];
+  let current = "";
+  let pending: { first: any; final: any } | undefined;
+  const full = (page: { doc?: string; body: string; url?: string; title?: string }) =>
+    ({ url: page.url ?? "https://shop.example/list", title: page.title ?? "Shop", doc: page.doc, body: page.body });
+  const worker = {
+    async request(command: string) {
+      sent.push(command);
+      if (command === "screenshot") return { path: "/tmp/none.jpg" };
+      if (command === "get text") return { text: current };
+      if (command === "get links") return { text: "" };
+      if (command === "settle") {
+        if (!pending) throw new Error("no wait is running in this session; take a new snapshot");
+        const { first, final } = pending;
+        pending = undefined;
+        if (settleMs) await new Promise((resolve) => setTimeout(resolve, settleMs));
+        current = final.body;
+        return { ...final, same: final.body === first.body && final.doc === first.doc && final.url === first.url };
+      }
+      const early = command.endsWith(" --early");
+      const page = pages[command.replace(/ --early$/, "")];
+      if (page === undefined) throw new Error(`unexpected command ${command}`);
+      current = page.body;
+      if (!early) return full(page);
+      if (!page.settled) return { ...full(page), settling: false };
+      pending = { first: full(page), final: full({ ...page, ...page.settled }) };
+      return { ...full(page), settling: true };
+    },
+  };
+  const queue = [...replies];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init: { body: string; signal?: AbortSignal }) => {
+    const body = JSON.parse(init.body);
+    requests.push({ url: String(url), ...body });
+    if (String(url).endsWith("/hold")) return new Response('{"released":true}');
+    const content = queue.shift() ?? '{"action":"stop","status":"failed","reason":"out of replies"}';
+    const timings = { prompt_n: 10, cache_n: 0, prompt_ms: 1, predicted_n: 5, predicted_ms: 1 };
+    if (!body.stream) return new Response(JSON.stringify({ choices: [{ message: { content } }], timings }));
+    const encode = (data: unknown) => new TextEncoder().encode(`data: ${JSON.stringify(data)}\n\n`);
+    const stream = new ReadableStream({
+      async start(controller) {
+        init.signal?.addEventListener("abort", () => { try { controller.error(new DOMException("cut", "AbortError")); } catch {} });
+        for (const piece of content.match(/[\s\S]{1,6}/g) ?? []) {
+          if (init.signal?.aborted) return;
+          controller.enqueue(encode({ choices: [{ delta: { content: piece } }], ...(perPiece ? { timings } : {}) }));
+          if (pieceMs) await new Promise((resolve) => setTimeout(resolve, pieceMs));
+        }
+        if (init.signal?.aborted) return;
+        controller.enqueue(encode({ choices: [{ delta: {} }], timings }));
+        controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    });
+    return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+  }) as typeof fetch;
+  const run = (goal: string, extra: Record<string, unknown> = {}) =>
+    runBrowserTask({ goal, session: "t", worker, llm: { endpoint: "http://llm/v1/chat/completions", model: "m", local: true },
+      url: "https://shop.example/list", lookAgainMs: 0, ...extra }).finally(() => { globalThis.fetch = realFetch; });
+  const chats = () => requests.filter((r) => !r.url.endsWith("/hold"));
+  return { sent, requests, chats, run };
+}
+
+test("the planner reads a page while its wait runs, and its reply is used when the page stood", async () => {
+  const list = '[e1] link "首頁"\n[e2] button "查詢"';
+  const h = earlySession(['{"action":"click","ref":"e2"}', '{"action":"done","answer":"15:11","evidence":["15:11"]}'], {
+    'open "https://shop.example/list"': { doc: "d1", body: list, settled: { body: list } },
+    "click e2": { doc: "d1", body: `${list}\n車次 0837 15:11`, settled: { body: `${list}\n車次 0837 15:11` } },
+  });
+  const result = await h.run("查 15:00 後的車");
+  assert.equal(result.status, "TASK_DONE");
+  assert.equal(result.answer, "15:11");
+  assert.deepEqual(h.sent.slice(0, 4), ['open "https://shop.example/list" --early', "settle", "click e2 --early", "settle"]);
+  assert.equal(h.chats().length, 2, "no reply is asked for twice: the answer written while the page settled is the answer");
+  assert.ok(h.chats().every((chat) => chat.stream === true));
+  assert.deepEqual(result.early, { asked: 2, kept: 2, redone: 0 });
+});
+
+test("a page that went on changing: the reply is cut and set aside, and the planner chooses again from the page as it ended", async () => {
+  const form = '[e1] link "首頁"\n[e2] button "查詢"\n載入中';
+  const h = earlySession([
+    '{"action":"click","ref":"e2"}',            // written while the page still said 載入中
+    '{"action":"done","answer":"15:11","evidence":["15:11"]}',
+  ], {
+    'open "https://shop.example/list"': { doc: "d1", body: form, settled: { body: form.replace("載入中", "車次 0837 15:11") } },
+  }, 20);
+  const result = await h.run("查 15:00 後的車");
+  assert.equal(result.status, "TASK_DONE");
+  assert.deepEqual(h.sent.filter((command) => command.startsWith("click")), [], "the reply chosen on the unsettled page is not run");
+  const [first, second] = h.chats();
+  // The conversation only grows (the engine resumes it): the cut reply stays, marked unused.
+  assert.deepEqual(second.messages.slice(0, first.messages.length), first.messages);
+  const cut = second.messages[first.messages.length];
+  assert.equal(cut.role, "assistant");
+  assert.ok('{"action":"click","ref":"e2"}'.startsWith(cut.content) && cut.content.length < 29 && cut.content.length > 0, cut.content);
+  const told = second.messages.at(-1).content;
+  assert.match(told, /^The page went on changing while you wrote that, so that reply was not used\./);
+  assert.match(told, /車次 0837 15:11/);
+  assert.match(told, /1 line listed before is gone|gone/);
+  assert.match(told, /Step 1 of at most 20/, "the step is asked for again, not counted twice");
+  assert.deepEqual(result.early, { asked: 1, kept: 0, redone: 1 });
+});
+
+test("a reply that was already complete when the page changed is set aside whole", async () => {
+  const h = earlySession(['{"action":"click","ref":"e2"}', '{"action":"done","answer":"15:11","evidence":["15:11"]}'], {
+    'open "https://shop.example/list"': { doc: "d1", body: '[e2] button "查詢"', settled: { doc: "d2", body: "車次 0837 15:11", url: "https://shop.example/result" } },
+  });
+  const result = await h.run("查 15:00 後的車");
+  assert.equal(result.status, "TASK_DONE");
+  assert.ok(!h.sent.some((command) => command.startsWith("click")));
+  const told = h.chats()[1].messages.at(-1).content;
+  assert.match(told, /It is now: Shop/);
+  assert.match(told, /車次 0837 15:11/);
+  assert.match(result.steps[0], /^open https:\/\/shop\.example\/list → Shop/);
+});
+
+test("only the last action of a reply is read early, and typing only once the worker has shown it knows --early", async () => {
+  const form = '[e1] select "出發站" selected="南港"\n[e2] textbox "時間"\n[e3] button "查詢"';
+  const typed = form.replace('"時間"', '"時間" value="15:00"');
+  const h = earlySession([
+    '[{"action":"select","ref":"e1","option":"南港"},{"action":"type","ref":"e2","text":"15:00"}]',
+    '{"action":"done","answer":"15:00","evidence":["15:00"]}',
+  ], {
+    'open "https://shop.example/list"': { doc: "d1", body: form, settled: { body: form } },
+    'select e1 "南港"': { doc: "d1", body: form },
+    'type e2 "15:00"': { doc: "d1", body: typed },
+  });
+  await h.run("填 15:00");
+  assert.deepEqual(h.sent.slice(0, 4), ['open "https://shop.example/list" --early', "settle", 'select e1 "南港"', 'type e2 "15:00" --early']);
+  // A worker that does not answer with "settling" would take --early after type for text.
+  const old = session(['{"action":"type","ref":"e2","text":"15:00"}', '{"action":"done","answer":"15:00","evidence":["15:00"]}'], {
+    'open "https://shop.example/list"': { doc: "d1", body: form },
+    'type e2 "15:00"': { doc: "d1", body: typed },
+  });
+  await old.run("填 15:00");
+  assert.deepEqual(old.raw.slice(0, 2), ['open "https://shop.example/list" --early', 'type e2 "15:00"']);
+  assert.ok(!old.raw.includes("settle"));
+});
+
+test("a planner that is not an engine of our own is never asked early", async () => {
+  const h = earlySession(['{"action":"click","ref":"e2"}', '{"action":"done","answer":"15:11","evidence":["15:11"]}'], {
+    'open "https://shop.example/list"': { doc: "d1", body: '[e2] button "查詢"', settled: { body: '[e2] button "查詢"' } },
+    "click e2": { doc: "d1", body: '[e2] button "查詢"\n車次 0837 15:11' },
+  });
+  const result = await h.run("查 15:00 後的車", { llm: { endpoint: "https://api.example/v1/chat/completions", model: "m" } });
+  assert.equal(result.status, "TASK_DONE");
+  assert.deepEqual(h.sent.slice(0, 2), ['open "https://shop.example/list"', "click e2"]);
+  assert.ok(h.chats().every((chat) => chat.stream === undefined));
+  assert.deepEqual(result.early, { asked: 0, kept: 0, redone: 0 });
+});
+
+test("an engine that is not known to resume a cut reply writes it to the end; the reply is still set aside", async () => {
+  const form = '[e2] button "查詢"\n載入中';
+  const h = earlySession(['{"action":"click","ref":"e2"}', '{"action":"done","answer":"15:11","evidence":["15:11"]}'], {
+    'open "https://shop.example/list"': { doc: "d1", body: form, settled: { body: form.replace("載入中", "車次 0837 15:11") } },
+  }, 5, false);
+  const result = await h.run("查 15:00 後的車");
+  assert.equal(result.status, "TASK_DONE");
+  assert.ok(!h.sent.some((command) => command.startsWith("click")));
+  const second = h.chats()[1];
+  assert.equal(second.messages.at(-2).content, '{"action":"click","ref":"e2"}', "whole, not cut");
+  assert.match(second.messages.at(-1).content, /^The page went on changing/);
+});
+
+test("after a page went on loading, the planner is given what a reader who waited would have been: not all the new lines", async () => {
+  const top = Array.from({ length: 20 }, (_, i) => `[e${i + 1}] link "分類 ${i + 1}"`).join("\n");
+  const item = (i: number) => `[e${100 + i}] link "商品 ${i} ${"規格說明".repeat(8)} $${1000 + i}"`;
+  const late = Array.from({ length: 400 }, (_, i) => item(i)).join("\n");   // about 24,000 characters arrive after the first look
+  const h = earlySession(['{"action":"click","ref":"e1"}', '{"action":"done","answer":"商品 0 $1000","evidence":["商品 0"]}'], {
+    'open "https://shop.example/list"': { doc: "d1", body: top, settled: { body: `${top}\n${late}` } },
+  }, 5);
+  const result = await h.run("第一個商品的價格");
+  assert.equal(result.status, "TASK_DONE");
+  const [first, second] = h.chats();
+  const told = second.messages.at(-1).content;
+  assert.match(told, /^The page went on changing/);
+  // The page a waiting reader gets: its first 6,000 characters. The update goes that far and no further.
+  const lines = `${top}\n${late}`.split("\n");
+  let chars = 0;
+  let count = 0;
+  while (count < lines.length && (count === 0 || chars + lines[count].length + 1 <= 6000)) chars += lines[count++].length + 1;
+  assert.ok(told.includes(lines[count - 1]), "the update reaches the end of that first part");
+  assert.ok(!told.includes(lines[count]) && !first.messages.at(-1).content.includes(lines[count]), "and stops there");
+  assert.match(told, /more new lines: \{"action":"more"\} shows them/);
+});
+
+test("time side by side is counted until the first of the two ends: a short reply beside a long wait", async () => {
+  const body = '[e1] button "加入比較"\n[e2] link "下一頁"';
+  const h = earlySession(['{"action":"done","answer":"有「加入比較」按鈕","evidence":["加入比較"]}'], {
+    'open "https://shop.example/list"': { doc: "d1", body, settled: {} },
+  }, 0, true, 300);
+  const result = await h.run("頁面上有沒有加入比較的按鈕");
+  assert.equal(result.status, "TASK_DONE");
+  assert.deepEqual(result.early, { asked: 1, kept: 1, redone: 0 });
+  // The reply came at once and then waited 300 ms for the page: those 300 ms were not side by side.
+  assert.ok(result.overlap_ms < 150, `overlap_ms ${result.overlap_ms}`);
+  assert.ok(result.elapsed_ms >= 290);
 });
