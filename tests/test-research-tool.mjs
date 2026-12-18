@@ -384,3 +384,16 @@ test('browser_intent: piweb progress rows, one task at a time per conversation, 
   globalThis.fetch = realFetch;
  }
 });
+
+test('research tool guidance requires keywords for all four queries and restricts verbatim q1 to specific names', async () => {
+ const {tools} = await setup();
+ const tool = tools.get('research');
+ const q1Desc = tool.parameters.properties.q1.description;
+ const q4Desc = tool.parameters.properties.q4.description;
+ assert.doesNotMatch(tool.description, /一字不差|copied character for character|no added words/);
+ assert.doesNotMatch(q1Desc, /一字不差|no added words/);
+ assert.match(q1Desc, /no sentences/i);
+ assert.match(tool.description, /q1-q3 run on 4get, q4 runs on Google/);
+ assert.match(tool.description, /local language/);
+ assert.match(q4Desc, /Google/);
+});

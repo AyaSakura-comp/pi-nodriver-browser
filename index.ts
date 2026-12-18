@@ -302,14 +302,19 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
   });
 
   // The invoking agent writes the search queries itself. Every extra token here is decoded on
-  // the critical path, so the rule asks for keyword queries, not sentences. q1 searches the
-  // subject exactly as the user wrote it: added keywords (妖怪, 故事, English glosses) narrow or
-  // drift the results for rare names.
-  const EXACT_Q1_RULE = "q1 is the exact search: the thing the user wants looked up, copied character for character (一字不差) from the user's message (for a follow-up on an earlier item: that item's name exactly as written), with nothing added, translated or reworded (user 「竹狐是什麼」 → q1 「竹狐」).";
+  // the critical path, so all four queries must be concise keywords, never full sentences or
+  // unresolved pronouns. Only when the user asks about a specific proper noun, title or
+  // product should q1 keep that exact name verbatim (e.g. 「竹狐是什麼」 → 「竹狐」);
+  // previously an unconditional "copied verbatim (一字不差)" rule on q1 made thinking-off
+  // models dump entire conversational sentences / 「這什麼」 into q1 and fill 10/12 top slots.
+  const RESEARCH_QUERY_RULE =
+    "research takes only q1, q2, q3, q4: four distinct, non-duplicate keyword queries (q1-q3 run on 4get, q4 runs on Google), each 2-6 plain keywords (no sentences, no conversational filler, no unresolved pronouns like 我附近/這邊/這什麼), relative dates replaced by concrete YYYY-MM-DD dates. " +
+    "When the user asks about a specific proper noun, title or product, keep that exact name verbatim in q1 (user 「竹狐是什麼」 → q1 「竹狐」); otherwise write direct keywords resolving any attached 📍 location (include city + neighborhood) or prior/image context. " +
+    "Keep each query in one language: for local places/shops/transit abroad, write primary queries in the local language (e.g. Japanese in Japan), and vary angles across q1-q4 (official source, exact figure, reviews, English).";
   toolApi.registerTool({
     name: "research",
     label: "Budgeted research",
-    description: "Web research, the default and only web search tool unless the user explicitly asks for Google: runs your keyword queries (3 fourget + 1 Google, so Google results are already included), resolves and deduplicates result URLs, crawls them in parallel in search order, and returns verbatim source-labelled evidence passages for your answer. You only choose what to search; everything else is fixed by the tool.",
+    description: "Web research, the default and only web search tool unless the user explicitly asks for Google: runs your keyword queries (q1-q3 on 4get + q4 on Google, so Google results are already included), resolves and deduplicates result URLs, crawls them in parallel in search order, and returns verbatim source-labelled evidence passages for your answer. You only choose what to search; everything else is fixed by the tool.",
     promptGuidelines: [
       "research is the default tool for any question needing web or current information (events, news, prices, schedules, facts, docs). Call it once, before any other search tool.",
       "research already runs its own Google query. Never add google_search (or browser google-search) to get Google results, to supplement research, or as a fallback when research fails or comes back thin; those are reserved for a user who explicitly says Google (e.g. 「用 Google 搜」).",
@@ -317,7 +322,7 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
       crawlGuards
         ? "Answer only from the evidence research returns and cite its source URLs; do not follow up with google_search or crawl unless the user asks."
         : "Answer from the evidence research returns and cite its source URLs. research already crawled its result pages, so do not crawl on your own afterwards, even when the evidence is thin: offer a deep crawl instead, and crawl only after the user asks for it or gives a URL. Do not follow up with google_search unless the user asks.",
-      `research takes only q1, q2, q3, q4. ${EXACT_Q1_RULE} q2-q4: distinct keyword queries, each 2-6 keywords (no sentences, no filler words), different angles (official source, exact figure, date, English), relative dates replaced by concrete YYYY-MM-DD dates.`,
+      RESEARCH_QUERY_RULE,
       "How to write the answer comes with the evidence (its closing instructions); follow them. A new question is answered breadth first (every option, one or two lines each).",
       "When the user asks to go deeper on one item from an earlier answer (quotes it, says 這個／第N個／詳細), call research again with queries about that item (its official page, details, 交通、票價、評價) instead of answering from the earlier overview.",
     ],
@@ -325,10 +330,10 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
     // one finished parameter at a time, so q1 reaches the extension (and its
     // search starts) while q2..q4 are still being written.
     parameters: Type.Object({
-      q1: Type.String({ minLength: 1, maxLength: 80, description: "exact search: the thing asked about, copied verbatim (一字不差) from the user's message, no added words" }),
-      q2: Type.String({ minLength: 1, maxLength: 80, description: "keyword query 2, a different angle" }),
-      q3: Type.String({ minLength: 1, maxLength: 80, description: "keyword query 3, a different angle" }),
-      q4: Type.String({ minLength: 1, maxLength: 80, description: "keyword query 4, a different angle" }),
+      q1: Type.String({ minLength: 1, maxLength: 80, description: "keyword query 1 (2-6 keywords, no sentences/pronouns; exact name verbatim only when a specific name/title is asked)" }),
+      q2: Type.String({ minLength: 1, maxLength: 80, description: "keyword query 2, distinct angle (2-6 keywords, one language)" }),
+      q3: Type.String({ minLength: 1, maxLength: 80, description: "keyword query 3, distinct angle (2-6 keywords, one language)" }),
+      q4: Type.String({ minLength: 1, maxLength: 80, description: "Google keyword query 4, distinct high-value angle (2-6 keywords, one language)" }),
     }),
     // Pi's terminal UI: the sites being read (each with its state, redrawn on every update) above
     // the evidence, which keeps Pi's own preview: ten lines until the row is expanded.
