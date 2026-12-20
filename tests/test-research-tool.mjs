@@ -27,10 +27,10 @@ function fakeWorker() {
  return worker;
 }
 
-async function setup({prefill = false, user = '使用者的問題'} = {}) {
+async function setup({prefill = false, user = '使用者的問題', config} = {}) {
  process.env.RESEARCH_ACTIVE_PREFILL = prefill ? '1' : '0';
  const worker = fakeWorker();
- const {tools, fire} = await register({worker});
+ const {tools, fire} = await register({config, worker});
  let branch = [];
  const ctx = {getContextUsage: () => ({tokens: 1000, contextWindow: 200000}),
   sessionManager: {getSessionId: () => 'owner', getBranch: () => branch},
@@ -220,7 +220,7 @@ test('a started job whose call never executes is dropped after a minute', async 
  assert.equal(worker.calls.length, 2);
 });
 
-test('a call RESEARCH_DONE_GUARD will block starts no job; asking for more does', async () => {
+test('a call RESEARCH_DONE_GUARD will block starts no job; asking for more or disabling researchRepeatGuard does', async () => {
  const {worker, fire, ctx, ask, stream, end} = await setup({user: '台積電收盤價'});
  await fire('tool_result', {toolName: 'research', isError: false, content: [{type: 'text', text: 'evidence'}]}, ctx);
  await stream('{"q1": "blocked follow-up query", ', {id: 'tc-9'});
@@ -229,6 +229,12 @@ test('a call RESEARCH_DONE_GUARD will block starts no job; asking for more does'
  await stream('{"q1": "requested follow-up query", ', {id: 'tc-10'});
  assert.equal(worker.calls.length, 1, 'an explicit request for more still starts one');
  await end('stop');
+
+ const unguarded = await setup({user: '台積電收盤價', config: {researchRepeatGuard: false}});
+ await unguarded.fire('tool_result', {toolName: 'research', isError: false, content: [{type: 'text', text: 'evidence'}]}, unguarded.ctx);
+ await unguarded.stream('{"q1": "second round query", ', {id: 'tc-11'});
+ assert.equal(unguarded.worker.calls.length, 1, 'disabling researchRepeatGuard allows speculative second research');
+ await unguarded.end('stop');
 });
 
 test('prefill: begin at the start, append each committed piece, end with the reply, cancel when not delivered', async () => {

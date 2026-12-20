@@ -225,9 +225,15 @@ The live tests run their own worker, profile and socket in a temporary directory
 | `PI_NODRIVER_SYSTEMD` | on | `0` starts the worker as a plain child instead of its own unit |
 | `RESEARCH_ACTIVE_PREFILL` | on | `0` stops warming the model with research evidence while it arrives |
 
-`browser-config.json` in `PI_AGENT_DIR`: `{"crawlGuards": false}` exempts `crawl` from the
-research guards (by default `crawl` is blocked before research unless the user gave a URL or
-asked for a crawl, and after research until the user asks for more).
+`browser-config.json` in `PI_AGENT_DIR`:
+
+- `{"crawlGuards": false}` exempts `crawl` from the research guards (by default `crawl` is
+  blocked before research unless the user gave a URL or asked for a crawl, and after research
+  until the user asks for more).
+- `{"researchRepeatGuard": false}` disables `RESEARCH_DONE_GUARD` for follow-up `research`
+  calls within the same turn (by default a second `research` call is blocked until the user
+  asks for more). Both switches are read dynamically from `browser-config.json`, so edits take
+  effect without restarting Pi.
 
 ## History
 

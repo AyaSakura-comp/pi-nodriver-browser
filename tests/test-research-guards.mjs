@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { message, register } from './fixtures/extension.mjs';
 
 async function load(config) {
  const { fire } = await register({config});
+ const configFile = join(process.env.PI_AGENT_DIR, 'browser-config.json');
  let branch = [];
  const ctx = {sessionManager: {getSessionId: () => 's1', getBranch: () => branch}};
  const call = async (toolName, input = {urls: ['https://example.com/']}) => (await fire('tool_call', {toolName, input}, ctx)) ?? {};
@@ -15,7 +18,7 @@ async function load(config) {
   if (research) await fire('tool_result', {toolName: 'research', isError: false, content: [{type: 'text', text: 'ok'}]}, ctx);
   return {crawl: Boolean((await call('crawl')).block), research: Boolean((await call('research')).block)};
  };
- return {turn, call, fire, ctx};
+ return {turn, call, fire, ctx, configFile};
 }
 
 test('guarded: research done blocks follow-up lookups unless the user asked for more', async () => {
@@ -36,6 +39,20 @@ test('crawlGuards false exempts only crawl', async () => {
  const {turn} = await load({crawlGuards: false});
  assert.equal((await turn({user: '台北天氣如何', research: false})).crawl, false);
  assert.deepEqual(await turn({user: '台北天氣如何'}), {crawl: false, research: true});
+});
+
+test('researchRepeatGuard false exempts only research and reloads live from browser-config.json', async () => {
+ const {turn, call, fire, ctx, configFile} = await load({crawlGuards: true, researchRepeatGuard: false});
+ assert.deepEqual(await turn({user: '台北天氣如何'}), {crawl: true, research: false});
+ const googleBlocked = await call('google_search', {searches: [{direction: 'd', query: 'q'}]});
+ assert.equal(googleBlocked.block, true, 'google_search stays guarded');
+ assert.doesNotMatch(googleBlocked.reason, /another research call/);
+ assert.equal((await call('fetch_image', {url: 'https://example.com/a.png'})).block, true, 'fetch_image stays guarded');
+ // Live config toggle: turning researchRepeatGuard back on blocks follow-up research without reload.
+ writeFileSync(configFile, JSON.stringify({crawlGuards: true, researchRepeatGuard: true}));
+ await fire('input', {text: '台北天氣如何'}, ctx);
+ await fire('tool_result', {toolName: 'research', isError: false, content: [{type: 'text', text: 'ok'}]}, ctx);
+ assert.equal((await call('research', {})).block, true);
 });
 
 test('a failed research still lets crawl run as the fallback', async () => {

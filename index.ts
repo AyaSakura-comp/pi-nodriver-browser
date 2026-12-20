@@ -91,14 +91,25 @@ function lastAssistantText(ctx: ExtensionContext): string {
   return "";
 }
 
-/** `"crawlGuards": false` in browser-config.json exempts crawl from RESEARCH_FIRST and RESEARCH_DONE_GUARD.
- * A missing or unreadable file keeps the guards on. */
-function crawlGuardsSetting(): boolean {
-  const path = join(process.env.PI_AGENT_DIR || join(homedir(), ".pi", "agent"), "browser-config.json");
+interface BrowserConfig {
+  crawlGuards: boolean;
+  researchRepeatGuard: boolean;
+}
+
+/** `browser-config.json` guard switches:
+ * - `"crawlGuards": false` exempts crawl from RESEARCH_FIRST and RESEARCH_DONE_GUARD.
+ * - `"researchRepeatGuard": false` exempts follow-up research calls from RESEARCH_DONE_GUARD.
+ * A missing or unreadable file keeps all guards on. Read dynamically so edits take effect live. */
+function readBrowserConfig(path: string): BrowserConfig {
   try {
-    return !existsSync(path) || JSON.parse(readFileSync(path, "utf8")).crawlGuards !== false;
+    if (!existsSync(path)) return { crawlGuards: true, researchRepeatGuard: true };
+    const parsed = JSON.parse(readFileSync(path, "utf8"));
+    return {
+      crawlGuards: parsed?.crawlGuards !== false,
+      researchRepeatGuard: parsed?.researchRepeatGuard !== false,
+    };
   } catch {
-    return true;
+    return { crawlGuards: true, researchRepeatGuard: true };
   }
 }
 
@@ -149,7 +160,9 @@ function guidanceInDescription<T extends { description: string; promptGuidelines
 
 export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClient(SOCKET, startWorker)) {
   const toolApi: ExtensionAPI = { ...pi, registerTool: (tool) => pi.registerTool(guidanceInDescription(tool)) };
-  const crawlGuards = crawlGuardsSetting();
+  const configPath = join(process.env.PI_AGENT_DIR || join(homedir(), ".pi", "agent"), "browser-config.json");
+  const config = () => readBrowserConfig(configPath);
+  const { crawlGuards: initialCrawlGuards } = config();
   // Kill switch for the research prompt prefill (on by default).
   const ACTIVE_PREFILL = process.env.RESEARCH_ACTIVE_PREFILL !== "0";
   registerBrowserIntent(toolApi, worker);
@@ -162,8 +175,12 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
   const newTurn = (asked = "", more = false, depth = false): Turn =>
     ({ asked, more, depth, researched: false, answered: false, intentUsed: false, imageTask: false, blocks: 0 });
   const turnOf = (sid: string) => turns.get(sid) ?? turns.set(sid, newTurn()).get(sid)!;
-  const guarded = (turn: Turn, tool: string) => FOLLOW_UP_LOOKUPS.has(tool) && (crawlGuards || tool !== "crawl")
-    && turn.answered && !turn.more && !(turn.imageTask && IMAGE_TASK_LOOKUPS.has(tool));
+  const guarded = (turn: Turn, tool: string, cfg: BrowserConfig = config()) =>
+    FOLLOW_UP_LOOKUPS.has(tool)
+    && (cfg.crawlGuards || tool !== "crawl")
+    && (cfg.researchRepeatGuard || tool !== "research")
+    && turn.answered && !turn.more
+    && !(turn.imageTask && IMAGE_TASK_LOOKUPS.has(tool));
 
   pi.on("input", (event, ctx) => {
     const asked = userBody(event.text);
@@ -186,11 +203,12 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
   pi.on("tool_call", (event, ctx) => {
     const turn = turnOf(sessionId(ctx));
     const tool = event.toolName;
+    const cfg = config();
     if (tool === "read" && IMAGE_SKILL_PATH.test(String((event.input as { path?: unknown }).path ?? ""))) turn.imageTask = true;
-    if (tool === "crawl" && crawlGuards && !turn.researched && !USER_GAVE_URL_OR_CRAWL.test(turn.asked)) {
+    if (tool === "crawl" && cfg.crawlGuards && !turn.researched && !USER_GAVE_URL_OR_CRAWL.test(turn.asked)) {
       return { block: true, reason: "RESEARCH_FIRST: use the research tool for web lookups (four keyword queries q1-q4). crawl is only for URLs the user gave." };
     }
-    if (guarded(turn, tool)) {
+    if (guarded(turn, tool, cfg)) {
       // research cannot read pages that render their data with JavaScript, and a user may ask to
       // act on a page research found: one browser_intent call per message is allowed after research.
       if (tool === "browser_intent" && !turn.intentUsed) {
@@ -204,7 +222,7 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
       };
       return {
         block: true,
-        reason: `RESEARCH_DONE_GUARD: research already returned enough evidence for this message. Answer now from that evidence, cite its URLs and say plainly what it does not cover, then ask the user whether they want a deep crawl of specific sources or more research. ${crawlGuards ? "crawl, " : ""}google_search, fetch_image(s), browser/browser_intent and another research call are only allowed after the user asks for them.${crawlGuards ? "" : " research already crawled its result pages, so do not crawl on your own either."}`,
+        reason: `RESEARCH_DONE_GUARD: research already returned enough evidence for this message. Answer now from that evidence, cite its URLs and say plainly what it does not cover, then ask the user whether they want a deep crawl of specific sources or more research. ${cfg.crawlGuards ? "crawl, " : ""}google_search, fetch_image(s), browser/browser_intent${cfg.researchRepeatGuard ? " and another research call" : ""} are only allowed after the user asks for them.${cfg.crawlGuards ? "" : " research already crawled its result pages, so do not crawl on your own either."}`,
       };
     }
     if (tool === "google_search" && !USER_WANTS_GOOGLE.test(turn.asked)) {
@@ -319,7 +337,7 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
       "research is the default tool for any question needing web or current information (events, news, prices, schedules, facts, docs). Call it once, before any other search tool.",
       "research already runs its own Google query. Never add google_search (or browser google-search) to get Google results, to supplement research, or as a fallback when research fails or comes back thin; those are reserved for a user who explicitly says Google (e.g. 「用 Google 搜」).",
       "For research queries, use the latest browser-date-context Today line for the local date; turn 今天/明天/這禮拜/週末 into concrete YYYY-MM-DD dates. Use gettime when exact current time is needed.",
-      crawlGuards
+      initialCrawlGuards
         ? "Answer only from the evidence research returns and cite its source URLs; do not follow up with google_search or crawl unless the user asks."
         : "Answer from the evidence research returns and cite its source URLs. research already crawled its result pages, so do not crawl on your own afterwards, even when the evidence is thin: offer a deep crawl instead, and crawl only after the user asks for it or gives a URL. Do not follow up with google_search unless the user asks.",
       RESEARCH_QUERY_RULE,
