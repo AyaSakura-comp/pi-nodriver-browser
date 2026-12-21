@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { localFiles, parseAction, parseActions, runBrowserTask } from "../browser-agent.ts";
+import { localFiles, parseAction, parseActions, runBrowserTask, urlsInText } from "../browser-agent.ts";
 
 const PAGE = (body: string) => `URL: https://shop.example/item\nTitle: Item\n---\n${body}`;
 
@@ -884,4 +884,120 @@ test("time side by side is counted until the first of the two ends: a short repl
   // The reply came at once and then waited 300 ms for the page: those 300 ms were not side by side.
   assert.ok(result.overlap_ms < 150, `overlap_ms ${result.overlap_ms}`);
   assert.ok(result.elapsed_ms >= 290);
+});
+
+// ---- leftover-tab provenance & unopened goal URL guard ---------------------------------
+
+test("urlsInText extracts HTTP(S) URLs cleanly across CJK brackets and punctuation", () => {
+  assert.deepEqual(
+    urlsInText("前往 https://maps.app.goo.gl/6GZzTPANtJYhHDHp9?g_st=ic ，確認店家"),
+    ["https://maps.app.goo.gl/6GZzTPANtJYhHDHp9?g_st=ic"],
+  );
+  assert.deepEqual(
+    urlsInText("前往 https://x.com/melon_omiya_02（メロンブックス@大宮店）或 https://www.booking.com/Share-hHn2Uxg。"),
+    ["https://x.com/melon_omiya_02", "https://www.booking.com/Share-hHn2Uxg"],
+  );
+});
+
+test("omitting url marks the leftover tab as from an earlier task and holds done once if a goal URL was not opened", async () => {
+  const fukushin = {
+    doc: "m1",
+    title: "Fukushin Nakaitabashi Shop - Google Maps",
+    url: "https://www.google.com/maps/place/Fukushin+Nakaitabashi+Shop/@35.7557579,139.69693",
+    body: "福しん 中板橋店\n3.6 顆星 (311)\nRamen restaurant",
+  };
+  const takahiro = {
+    doc: "m2",
+    title: "Shokudo Takahiro Nakaitabashi - Google Maps",
+    url: "https://www.google.com/maps?q=食堂+髙ひろ+中板橋店",
+    body: "食堂 髙ひろ 中板橋店\n3.8 顆星 (320)\nSyokudo and Teishoku restaurant",
+  };
+  // Even if a distracted planner ignores Step 1's leftover warning and replies done from Fukushin,
+  // the guard holds done once and tells it to open the new short link.
+  const h = session([
+    '{"action":"done","answer":"福しん 中板橋店","evidence":["福しん 中板橋店"]}',
+    '{"action":"open","url":"https://maps.app.goo.gl/6GZzTPANtJYhHDHp9?g_st=ic"}',
+    '{"action":"done","answer":"食堂 髙ひろ 中板橋店","evidence":["食堂 髙ひろ 中板橋店"]}',
+  ], {
+    snapshot: fukushin,
+    'open "https://maps.app.goo.gl/6GZzTPANtJYhHDHp9?g_st=ic"': takahiro,
+  });
+  const result = await h.run("前往 https://maps.app.goo.gl/6GZzTPANtJYhHDHp9?g_st=ic 確認這是哪一間店", {
+    url: undefined,
+    previousOpen: { asked: "https://maps.app.goo.gl/X5HCAoNaKhZW2uDN6?g_st=ic", doc: "m1", url: fukushin.url },
+  });
+  assert.equal(result.status, "TASK_DONE");
+  assert.equal(result.answer, "食堂 髙ひろ 中板橋店");
+  assert.deepEqual(result.last_open, {
+    asked: "https://maps.app.goo.gl/6GZzTPANtJYhHDHp9?g_st=ic",
+    doc: "m2",
+    url: takahiro.url,
+  });
+  assert.ok(h.sent.includes('open "https://maps.app.goo.gl/6GZzTPANtJYhHDHp9?g_st=ic"'));
+  const firstPrompt = h.chats()[0].messages[1].content;
+  assert.match(firstPrompt, /Current tab \(already open from an earlier task, previously opened from https:\/\/maps\.app\.goo\.gl\/X5HCAoNaKhZW2uDN6\?g_st=ic; no URL has been opened for this task yet\):/);
+  assert.match(firstPrompt, /https:\/\/maps\.app\.goo\.gl\/6GZzTPANtJYhHDHp9\?g_st=ic in the goal has NOT been opened yet/);
+  const heldPrompt = h.chats()[1].messages.at(-1).content;
+  assert.match(heldPrompt, /done was not accepted yet: no URL was opened during this task/);
+  assert.match(heldPrompt, /opened earlier from https:\/\/maps\.app\.goo\.gl\/X5HCAoNaKhZW2uDN6\?g_st=ic/);
+});
+
+test("done on a leftover tab is NOT blocked when the goal URL is already open, typed into a field, or confirmed intentional", async () => {
+  // 1) Already opened from the exact same short URL on the same doc.
+  const sameShort = session(['{"action":"done","answer":"福しん","evidence":["福しん"]}'], {
+    snapshot: { doc: "m1", url: "https://www.google.com/maps/place/Fukushin", title: "Fukushin", body: "福しん 3.6" },
+  });
+  const r1 = await sameShort.run("確認 https://maps.app.goo.gl/X5HCAoNaKhZW2uDN6?g_st=ic 評分", {
+    url: undefined,
+    previousOpen: { asked: "https://maps.app.goo.gl/X5HCAoNaKhZW2uDN6?g_st=ic", doc: "m1", url: "https://www.google.com/maps/place/Fukushin" },
+  });
+  assert.equal(r1.status, "TASK_DONE");
+  assert.equal(r1.model_calls, 1);
+  assert.ok(!sameShort.chats()[0].messages[1].content.includes("has NOT been opened yet"));
+
+  // 2) URL in the goal was typed into a form field rather than navigated to.
+  const typedUrl = session([
+    '{"action":"type","ref":"e1","text":"https://github.com/org/repo"}',
+    '{"action":"done","answer":"已填入","evidence":["repo field"]}',
+  ], {
+    snapshot: { doc: "f1", url: "https://form.example/new", title: "Form", body: 'repo field\n[e1] textbox "Repository URL"' },
+    'type e1 "https://github.com/org/repo"': { doc: "f1", url: "https://form.example/new", title: "Form", body: 'repo field\n[e1] textbox "Repository URL" value="https://github.com/org/repo"' },
+  });
+  const r2 = await typedUrl.run("把 https://github.com/org/repo 填進表單欄位", { url: undefined });
+  assert.equal(r2.status, "TASK_DONE");
+  assert.equal(r2.model_calls, 2);
+
+  // 3) Login continuation redirects straight to the goal URL without calling open.
+  const loginRedirect = session([
+    '{"action":"click","ref":"e1"}',
+    '{"action":"done","answer":"在庫あり","evidence":["在庫あり"]}',
+  ], {
+    snapshot: { doc: "l1", url: "https://x.com/i/flow/login", title: "Login", body: '請先登入\n[e1] button "Log in"' },
+    "click e1": { doc: "l2", url: "https://x.com/animateoomiya", title: "animate", body: "在庫あり" },
+  });
+  const r3 = await loginRedirect.run("登入後看 https://x.com/animateoomiya 的貼文", { url: undefined });
+  assert.equal(r3.status, "TASK_DONE");
+  assert.equal(r3.model_calls, 2);
+  assert.equal(r3.last_open, undefined, "navigating via click clears any previous open");
+
+  // 4) Intentional answer without opening the mentioned URL succeeds on the second done.
+  const intentional = session([
+    '{"action":"done","answer":"留在目前頁面","evidence":["目前頁面"]}',
+    '{"action":"done","answer":"留在目前頁面","evidence":["目前頁面"]}',
+  ], {
+    snapshot: { doc: "p1", url: "https://shop.example/current", title: "Current", body: "目前頁面" },
+  });
+  const r4 = await intentional.run("不要打開 https://other.example/page ，只回報目前頁面", { url: undefined });
+  assert.equal(r4.status, "TASK_DONE");
+  assert.equal(r4.model_calls, 2);
+});
+
+test("when options.url IS passed, Step 1 explicitly reports Opened <url> and records last_open", async () => {
+  const h = session(['{"action":"done","answer":"ok","evidence":["ok"]}'], {
+    'open "https://maps.app.goo.gl/abc"': { doc: "d9", url: "https://www.google.com/maps/place/Test", title: "Test", body: "ok" },
+  });
+  const result = await h.run("查這間店", { url: "https://maps.app.goo.gl/abc" });
+  assert.equal(result.status, "TASK_DONE");
+  assert.match(h.chats()[0].messages[1].content, /Opened https:\/\/maps\.app\.goo\.gl\/abc:\nPage: Test/);
+  assert.deepEqual(result.last_open, { asked: "https://maps.app.goo.gl/abc", doc: "d9", url: "https://www.google.com/maps/place/Test" });
 });

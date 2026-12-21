@@ -102,6 +102,12 @@ export interface LlmConfig {
   local?: boolean;             // local Strata/llama.cpp-style server: greedy, thinking off, engine hold
 }
 
+export interface PreviousOpen {
+  asked: string;
+  doc: string;
+  url: string;
+}
+
 export interface TaskOptions {
   goal: string;
   url?: string;
@@ -115,6 +121,8 @@ export interface TaskOptions {
   onProgress?: (line: string) => void;
   /** Milliseconds between looks at a page on which "more" found nothing new (tests pass 0). */
   lookAgainMs?: number;
+  /** The last URL explicitly opened on this session's tab in an earlier task, if known. */
+  previousOpen?: PreviousOpen;
 }
 
 export type TaskStatus = "TASK_DONE" | "TASK_UNVERIFIED" | "TASK_STOPPED" | "TASK_FAILED"
@@ -156,6 +164,8 @@ export interface TaskResult {
   model_calls: number;
   trace: TraceSpan[];
   planner_switched?: string;
+  /** The last URL explicitly opened during this task, when the final page is still that open's document. */
+  last_open?: PreviousOpen;
 }
 
 const SYSTEM_PROMPT = `You operate a real Chrome browser to complete the user's goal. This conversation is the task so far: each of your replies is a browser action, and each user message says what it did and what the page shows now.
@@ -352,6 +362,36 @@ function quoteFound(quote: string, pages: string[]): boolean {
     }
   }
   return false;
+}
+
+/** Explicit HTTP(S) URLs written in text (goals, answers), without trailing punctuation or CJK brackets. */
+export function urlsInText(text: string): string[] {
+  const matches = text.match(/https?:\/\/[^\s"'`<>()（）\]｜|，、；：。！？「」『』]+/g) ?? [];
+  const out: string[] = [];
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?]+$/, "");
+    try {
+      const parsed = new URL(cleaned);
+      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !out.includes(cleaned)) out.push(cleaned);
+    } catch {}
+  }
+  return out;
+}
+
+/** Whether two URLs point to the same address (ignoring www., trailing slash, and fragment). */
+function sameUrl(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    return ua.protocol === ub.protocol
+      && ua.hostname.toLowerCase().replace(/^www\./, "") === ub.hostname.toLowerCase().replace(/^www\./, "")
+      && ua.port === ub.port
+      && ua.pathname.replace(/\/$/, "") === ub.pathname.replace(/\/$/, "")
+      && ua.search === ub.search;
+  } catch {
+    return a.replace(/\/$/, "") === b.replace(/\/$/, "");
+  }
 }
 
 /** host + path of an address, for "the same page but for its query" (a guess next to a real link). */
@@ -618,6 +658,15 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
   let limitStep = -1;                        // ...and the step whose action it was
   let stepNow = 0;
   let confirmBox: { ref: string; state: string; question: string } | undefined;  // a confirm box that was answered Cancel
+  const goalUrls = urlsInText(goal);
+  const openedUrls = new Set<string>();     // URLs explicitly opened during this task (options.url or open action)
+  const typedTexts: string[] = [];          // texts typed during this task (a URL in the goal may be form input)
+  let startedOnLeftover = false;            // started without options.url on a page left open from an earlier task
+  let leftoverDoc = "";
+  let prevOpened: string | undefined;       // URL that originally opened the leftover tab, when still on its doc
+  let lastOpen: PreviousOpen | undefined;   // latest open in this task (or inherited when staying on its doc)
+  let settlingOpenAsked = "";               // non-empty while the settling page belongs to an `open` call
+  let unopenedUrlReminded = false;
   let overlapMs = 0;
   const early = { asked: 0, kept: 0, redone: 0 };
   // A worker that knows --early says so in its results ("settling"). One that does not
@@ -717,6 +766,7 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
       status, answer: "", evidence: [], steps, url: finalUrl, title: view.title || undefined, screenshot,
       ...(files.length ? { files } : {}),
       ...(switched ? { planner_switched: switched } : {}),
+      ...(lastOpen && lastOpen.doc === view.doc ? { last_open: lastOpen } : {}),
       page_excerpt: view.lines.join("\n").slice(0, 1500), elapsed_ms: Date.now() - started,
       llm_ms: llmMs, browser_ms: browserMs, wait_ms: waitMs, overlap_ms: overlapMs, early, model_calls: modelCalls, trace,
       ...extra,
@@ -783,6 +833,8 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
   const readWhileSettling = async (step: number): Promise<string | undefined> => {
     const shown = settling!;
     settling = undefined;
+    const openAsked = settlingOpenAsked;
+    settlingOpenAsked = "";
     early.asked++;
     const t0 = Date.now();
     let settledAt = t0;
@@ -826,8 +878,10 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
     if (stood) {
       // Lines the planner has not been shown may differ (below the part it read): take them, show nothing twice.
       if (final && final.same !== true) {
-        adopt(final);
+        const settledChange = adopt(final);
         view.notes.splice(0);
+        if (openAsked) lastOpen = { asked: openAsked, doc: view.doc, url: view.url };
+        else if (settledChange.newDoc) lastOpen = undefined;
       }
       early.kept++;
       return said;
@@ -840,6 +894,8 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
     // as 10,000 characters of them, where the waited-for page shows its first 6,000.)
     const waited = PageView.part(PageView.linesOf(final!), shown.seen, shown.limit).end;
     const change = adopt(final!);
+    if (openAsked) lastOpen = { asked: openAsked, doc: view.doc, url: view.url };
+    else if (change.newDoc) lastOpen = undefined;
     const noted: string[] = Array.isArray(final!.notes) ? final!.notes.map(String) : [];
     const box = noted.join(" ").match(/confirm: (.*?) → answered Cancel/);
     confirmBox = box && shown.ref ? { ref: shown.ref, state: view.state(), question: box[1].slice(0, 200) } : undefined;
@@ -865,14 +921,18 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
 
   try {
     let first = "(No page is open yet: open a URL, or use google.)";
+    let step1Hint = "";
     if (options.url) {
       progress(`🌐 open ${shortUrl(options.url)}`);
       try {
         const opened = await browser(`open ${quote(options.url)}${llm.local ? " --early" : ""}`, "open");
         if (typeof opened.settling === "boolean") earlyKnown = true;
         adopt(opened);
+        openedUrls.add(options.url);
+        lastOpen = { asked: options.url, doc: view.doc, url: view.url };
+        if (opened.settling === true) settlingOpenAsked = options.url;
         steps.push(`open ${options.url} → ${view.title || shortUrl(view.url)}`);
-        first = block("page");
+        first = `Opened ${options.url}:\n${block("page")}`;
         noteSettling(opened, "", `open ${options.url}`);
       } catch (error) {
         const message = `open ${options.url} failed: ${(error as Error).message}`;
@@ -882,10 +942,28 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
     } else {
       try {
         adopt(await browser("snapshot", "snapshot"));
-        if (view.open) first = block("page");
+        if (view.open) {
+          startedOnLeftover = true;
+          leftoverDoc = view.doc;
+          if (options.previousOpen && options.previousOpen.doc === view.doc) {
+            prevOpened = options.previousOpen.asked;
+            lastOpen = { ...options.previousOpen, url: view.url };
+          }
+          const origin = prevOpened && !sameUrl(prevOpened, view.url)
+            ? `, previously opened from ${prevOpened}`
+            : "";
+          const unopenedStart = goalUrls.filter((u) => !sameUrl(u, view.url) && !(prevOpened && sameUrl(u, prevOpened)));
+          if (unopenedStart.length) {
+            step1Hint = ` Reminder: ${unopenedStart.join(", ")} in the goal has NOT been opened yet — open it first unless you must finish a step on this leftover page first (such as logging in).`;
+          }
+          const hint = unopenedStart.length
+            ? `\nNote: ${unopenedStart.join(", ")} in the goal has NOT been opened yet — do not treat this tab as its destination; open it first unless you must finish a step on this page first (such as logging in).`
+            : "";
+          first = `Current tab (already open from an earlier task${origin}; no URL has been opened for this task yet):${hint}\n${block("page")}`;
+        }
       } catch {}
     }
-    messages.push({ role: "user", content: `${head}${first}\n\nStep 1 of at most ${MAX_STEPS}. Reply with JSON.` });
+    messages.push({ role: "user", content: `${head}${first}\n\nStep 1 of at most ${MAX_STEPS}.${step1Hint} Reply with JSON.` });
     wallSeen = onWall();
 
     for (let step = 1; step <= MAX_STEPS; step++) {
@@ -951,6 +1029,11 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
         if (kind === "search") kind = "google";
         if (kind === "fill") kind = "type";
 
+        const fail = (message: string, stepLine?: string) => {
+          results.push(message);
+          if (stepLine) steps.push(stepLine);
+        };
+
         if (kind === "done" || kind === "stop") {
           if (index > 0) {
             results.push(`${kind} was not taken: it must be the only action of a reply, after you have seen what the others did.`);
@@ -972,6 +1055,25 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
             steps.push(`stop ${status}: ${reason}`);
             return await finish(mapped, { reason: mapped === "TASK_UNSUPPORTED" && toolLimit && !reason.includes(toolLimit.slice(0, 40))
               ? `${reason}${reason ? " " : ""}(tool limit: ${toolLimit})` : reason });
+          }
+          // Mechanical guard: if this task started on a leftover tab (no start url) and never
+          // opened any URL, hold `done` once when the goal names an unopened URL that is neither
+          // this page nor typed form input. Prevents short/share links (maps.app.goo.gl,
+          // booking.com/Share-...) from silently answering from the previous store/hotel.
+          if (startedOnLeftover && openedUrls.size === 0 && !unopenedUrlReminded) {
+            const unopened = goalUrls.filter((u) =>
+              !sameUrl(u, view.url)
+              && !(prevOpened && sameUrl(u, prevOpened) && view.doc === leftoverDoc)
+              && !typedTexts.some((t) => t.includes(u)));
+            if (unopened.length) {
+              unopenedUrlReminded = true;
+              const origin = prevOpened && !sameUrl(prevOpened, view.url) ? ` (opened earlier from ${prevOpened})` : "";
+              fail(
+                `done was not accepted yet: no URL was opened during this task, so the browser is still on the page left over from an earlier task (${view.url}${origin}). The goal mentions ${unopened.join(", ")}, which was never opened. If the goal asks about that URL, call {"action":"open","url":${JSON.stringify(unopened[0])}} now. Only reply done again if you intentionally meant to answer from the leftover page without opening it.`,
+                `done → held (goal URL ${shortUrl(unopened[0])} not opened yet)`,
+              );
+              break;
+            }
           }
           // [e12] in the answer is that link's address (put in after the check below: those
           // addresses are real; the check is for the ones the planner wrote itself).
@@ -1020,14 +1122,12 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
           });
         }
 
-        const fail = (message: string, stepLine?: string) => {
-          results.push(message);
-          if (stepLine) steps.push(stepLine);
-        };
         let command = "";
         let label = "";
         let guessed = false;
         let openNote = "";
+        let openedTarget = "";
+        let typedValue = "";
         const name = describeElement(line, ref);
         // "dialog":"ok" is taken only for the action a confirm box was just answered Cancel for.
         const okDialog = /^(ok|accept|yes|true)$/i.test(String(action.dialog ?? "")) && !!confirmBox
@@ -1078,6 +1178,7 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
           }
           // The value goes only into the command for the browser; the label, steps and the
           // conversation keep the name.
+          typedValue = text;
           command = `type ${ref} ${quote(typed.text)}${action.submit ? " --submit" : ""}`;
           label = `⌨️ type ${quote(text)} into ${name}${action.submit ? " + Enter" : ""}`;
         } else if (kind === "select") {
@@ -1130,6 +1231,7 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
             }
           }
           asked = target;
+          openedTarget = target;
           command = `open ${quote(target)}`;
           label = `🌐 open ${shortUrl(target)}`;
         } else {
@@ -1196,6 +1298,14 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
           if (typeof result.settling === "boolean") earlyKnown = true;
           earlyResult = result.settling === true ? { result, ref, plain } : undefined;
           const change = adopt(result);
+          if (kind === "open" && openedTarget) {
+            openedUrls.add(openedTarget);
+            lastOpen = { asked: openedTarget, doc: view.doc, url: view.url };
+            if (result.settling === true) settlingOpenAsked = openedTarget;
+          } else {
+            if (kind === "type" && typedValue) typedTexts.push(typedValue);
+            if (change.newDoc || kind === "google" || kind === "back") lastOpen = undefined;
+          }
           const said: string[] = Array.isArray(result.notes) ? result.notes.map(String) : [];
           const box = said.join(" ").match(/confirm: (.*?) → answered Cancel/);
           confirmBox = box && ref ? { ref, state: view.state(), question: box[1].slice(0, 200) } : undefined;

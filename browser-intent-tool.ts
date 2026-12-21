@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { runBrowserTask, type LlmConfig, type TaskResult, type WorkerLike } from "./browser-agent.ts";
+import { runBrowserTask, type LlmConfig, type PreviousOpen, type TaskResult, type WorkerLike } from "./browser-agent.ts";
 
 // Planner model when the conversation's own model cannot be called over /chat/completions,
 // and the fallback when it cannot produce browser actions.
@@ -65,7 +65,7 @@ The result names a screenshot of where it ended; the image itself is attached wh
 const GUIDELINES = [
   "When the user asks to use the browser or to act on a website (用瀏覽器、打開網站、幫我點/登入/填表/操作), call browser_intent, not research.",
   "browser_intent takes {url?, goal}: put what to find or do and every constraint in the goal (e.g. \"price of the single unit, not a bundle; do not add to cart\"). The autopilot does the clicking; one call per user goal.",
-  "url can be any start page: the exact page when you have it, otherwise the site's home page or a Google search URL. Omit url to continue on the page this conversation's last browser task ended on (follow-ups, screenshots).",
+  "Always pass url when the user gives a URL (including short/share links like maps.app.goo.gl or booking.com/Share-...) or asks to open a new page or site; omitting url leaves the browser on the previous task's page without navigating. Omit url only to continue on the exact page this conversation's last browser task ended on (login steps, follow-ups, screenshots).",
   "When the user gives login details or a one-time code for a page the previous call stopped at, call again without url and put them in the goal; they are typed only into the fields that ask for them.",
   "Login details from piweb (🔑) are names like $PIWEB_SECRET_GITHUB_USER / $PIWEB_SECRET_GITHUB_PASS: put the names in the goal as they are; the autopilot types the real values. Never ask the user to type them in chat.",
   "To upload a file, write its absolute local path in the goal (\"upload /home/me/photo.jpg as the print file\"); only paths written in the goal can be uploaded.",
@@ -113,6 +113,7 @@ export default function registerBrowserIntent(pi: ExtensionAPI, worker: WorkerLi
   // One window per conversation: parallel calls would drive the same page at once, so they
   // queue. The window outlives the Pi process (see session_shutdown in index.ts).
   const queues = new Map<string, Promise<unknown>>();
+  const lastOpens = new Map<string, PreviousOpen>();
 
   pi.registerTool({
     name: "browser_intent",
@@ -120,7 +121,7 @@ export default function registerBrowserIntent(pi: ExtensionAPI, worker: WorkerLi
     description: DESCRIPTION,
     promptGuidelines: GUIDELINES,
     parameters: Type.Object({
-      url: Type.Optional(Type.String({ description: "Start page (exact page, site home page, or a Google search URL). Omit to continue on this conversation's current page." })),
+      url: Type.Optional(Type.String({ description: "Start URL to open first (exact page, short/share link, site home page, or Google search URL). Always pass url when opening a new link or site; omit only to continue on the exact page this conversation's previous browser_intent call ended on." })),
       goal: Type.String({ description: "What to find or do, with every constraint (e.g. \"price and stock of the single-unit DGX Spark, not a bundle; do not add to cart\")." }),
       confirm: Type.Optional(Type.Boolean({ description: "Only when the user explicitly approved the irreversible step a previous TASK_NEEDS_CONFIRM stopped at." })),
     }),
@@ -138,18 +139,24 @@ export default function registerBrowserIntent(pi: ExtensionAPI, worker: WorkerLi
       });
       show(lines[0]);
       const session = `intent-${ctx.sessionManager.getSessionId()}`;
-      const task = (queues.get(session) ?? Promise.resolve()).then(() => runBrowserTask({
-        goal, url, confirm: params.confirm === true, session, worker, llm, fallbackLlm: DEFAULT_LLM,
-        // The hard limit counts from the start of this task, not from the wait in the queue. The
-        // task ends itself first: after 150 s of its own work, or 300 s on the clock when the
-        // engine was busy with other requests.
-        signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(320_000)]),
-        onProgress: (line) => {
-          const stamped = `${((Date.now() - started) / 1000).toFixed(1)}s ${line}`;
-          lines.push(stamped);
-          show(stamped);
-        },
-      }));
+      const task = (queues.get(session) ?? Promise.resolve()).then(async () => {
+        const res = await runBrowserTask({
+          goal, url, confirm: params.confirm === true, session, worker, llm, fallbackLlm: DEFAULT_LLM,
+          previousOpen: lastOpens.get(session),
+          // The hard limit counts from the start of this task, not from the wait in the queue. The
+          // task ends itself first: after 150 s of its own work, or 300 s on the clock when the
+          // engine was busy with other requests.
+          signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(320_000)]),
+          onProgress: (line) => {
+            const stamped = `${((Date.now() - started) / 1000).toFixed(1)}s ${line}`;
+            lines.push(stamped);
+            show(stamped);
+          },
+        });
+        if (res.last_open) lastOpens.set(session, res.last_open);
+        else lastOpens.delete(session);
+        return res;
+      });
       const settled = task.catch(() => undefined);
       queues.set(session, settled);
       const result = await task.finally(() => {

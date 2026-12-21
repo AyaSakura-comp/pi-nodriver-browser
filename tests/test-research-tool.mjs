@@ -391,6 +391,48 @@ test('browser_intent: piweb progress rows, one task at a time per conversation, 
  }
 });
 
+test('browser_intent: remembers last opened URL across consecutive calls in the same session', async () => {
+ const {worker, tools, ctx} = await setup();
+ const fukushin = {doc: 'm1', url: 'https://www.google.com/maps/place/Fukushin', title: 'Fukushin', body: '福しん 3.6'};
+ const takahiro = {doc: 'm2', url: 'https://www.google.com/maps/place/Takahiro', title: 'Takahiro', body: '食堂 髙ひろ 3.8'};
+ let current = fukushin;
+ worker.request = async (command) => {
+  command = command.replace(/ --early$/, '');
+  if (command === 'screenshot') return {path: '/nonexistent/shot.jpg'};
+  if (command === 'get text') return {text: current.body};
+  if (command === 'get links') return {text: ''};
+  if (command === 'snapshot') return current;
+  if (command === 'open "https://maps.app.goo.gl/OLD"') { current = fukushin; return current; }
+  if (command === 'open "https://maps.app.goo.gl/NEW"') { current = takahiro; return current; }
+  throw new Error(`unexpected ${command}`);
+ };
+ const prompts = [];
+ const replies = [
+  '{"action":"done","answer":"福しん","evidence":["福しん 3.6"]}',
+  '{"action":"open","url":"https://maps.app.goo.gl/NEW"}',
+  '{"action":"done","answer":"食堂 髙ひろ","evidence":["食堂 髙ひろ 3.8"]}',
+ ];
+ const realFetch = globalThis.fetch;
+ globalThis.fetch = async (_url, init) => {
+  if (String(_url).endsWith('/hold')) return new Response('{}');
+  prompts.push(JSON.parse(init.body).messages[1].content);
+  return new Response(JSON.stringify({choices: [{message: {content: replies.shift()}}]}));
+ };
+ try {
+  const tool = tools.get('browser_intent');
+  const first = await tool.execute('c1', {url: 'https://maps.app.goo.gl/OLD', goal: '這間是哪間'}, undefined, undefined, {...ctx, model: undefined});
+  assert.equal(first.details.status, 'TASK_DONE');
+  const second = await tool.execute('c2', {goal: '前往 https://maps.app.goo.gl/NEW 確認是哪間'}, undefined, undefined, {...ctx, model: undefined});
+  assert.equal(second.details.status, 'TASK_DONE');
+  assert.match(second.content[0].text, /食堂 髙ひろ/);
+  // Call 2's Step 1 prompt carries the exact previous short URL from Call 1.
+  assert.match(prompts[1], /previously opened from https:\/\/maps\.app\.goo\.gl\/OLD/);
+  assert.match(prompts[1], /https:\/\/maps\.app\.goo\.gl\/NEW in the goal has NOT been opened yet/);
+ } finally {
+  globalThis.fetch = realFetch;
+ }
+});
+
 test('research tool guidance requires keywords for all four queries and restricts verbatim q1 to specific names', async () => {
  const {tools} = await setup();
  const tool = tools.get('research');
