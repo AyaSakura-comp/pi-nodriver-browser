@@ -1001,3 +1001,64 @@ test("when options.url IS passed, Step 1 explicitly reports Opened <url> and rec
   assert.match(h.chats()[0].messages[1].content, /Opened https:\/\/maps\.app\.goo\.gl\/abc:\nPage: Test/);
   assert.deepEqual(result.last_open, { asked: "https://maps.app.goo.gl/abc", doc: "d9", url: "https://www.google.com/maps/place/Test" });
 });
+
+test("finish retries transient screenshot failure once and records screenshot_error if both fail", async () => {
+  const mkWorker = (outcomes: Array<string | Error>) => {
+    let shotCalls = 0;
+    const body = PAGE("價錢 $990");
+    return {
+      get shotCalls() { return shotCalls; },
+      worker: {
+        async request(command: string) {
+          command = command.replace(/ --early$/, "");
+          if (command === "screenshot") {
+            const next = outcomes[shotCalls++] ?? new Error("unexpected shot");
+            if (next instanceof Error) throw next;
+            return { path: next };
+          }
+          if (command === "get text") return { text: body };
+          return { doc: "d1", url: "https://shop.example/item", title: "Item", snapshot: body };
+        },
+      },
+    };
+  };
+
+  const realFetch = globalThis.fetch;
+  try {
+    // 1) Transient first failure succeeds on retry.
+    const transient = mkWorker([new Error("transient busy"), "/tmp/recovered-proof.jpg"]);
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      choices: [{ message: { content: '{"action":"done","answer":"$990","evidence":["$990"]}' } }],
+    }))) as typeof fetch;
+    const progressLog: string[] = [];
+    const ok = await runBrowserTask({
+      goal: "查價錢",
+      url: "https://shop.example/item",
+      session: "t-retry",
+      worker: transient.worker,
+      llm: { endpoint: "http://llm/chat", model: "m", local: true },
+      onProgress: (line) => progressLog.push(line),
+    });
+    assert.equal(ok.status, "TASK_DONE");
+    assert.equal(transient.shotCalls, 2);
+    assert.equal(ok.screenshot, "/tmp/recovered-proof.jpg");
+    assert.equal(ok.screenshot_error, undefined);
+    assert.ok(progressLog.some((l) => l.includes("截圖證明")));
+
+    // 2) Persistent failure records screenshot_error honestly.
+    const failing = mkWorker([new Error("CDP closed"), new Error("CDP closed")]);
+    const bad = await runBrowserTask({
+      goal: "查價錢",
+      url: "https://shop.example/item",
+      session: "t-fail",
+      worker: failing.worker,
+      llm: { endpoint: "http://llm/chat", model: "m", local: true },
+    });
+    assert.equal(bad.status, "TASK_DONE");
+    assert.equal(failing.shotCalls, 2);
+    assert.equal(bad.screenshot, undefined);
+    assert.match(bad.screenshot_error ?? "", /CDP closed/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

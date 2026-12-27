@@ -152,6 +152,7 @@ export interface TaskResult {
   title?: string;
   steps: string[];
   screenshot?: string;
+  screenshot_error?: string;
   /** Files the task's actions produced: downloads, a page saved as PDF when it asked to print. */
   files?: string[];
   page_excerpt?: string;
@@ -754,16 +755,33 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
 
   const finish = async (status: TaskStatus, extra: Partial<TaskResult>): Promise<TaskResult> => {
     let screenshot: string | undefined;
-    if (view.open) {
-      try {
+    let screenshotError: string | undefined;
+    if (view.open || Boolean(finalUrl)) {
+      progress("📸 截圖證明");
+      for (let attempt = 0; attempt < 2 && !screenshot; attempt++) {
+        if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 250));
         const t = Date.now();
-        screenshot = (await worker.request("screenshot", session, AbortSignal.timeout(10_000))).path;
-        trace.push({ at_ms: t - started, ms: Date.now() - t, kind: "browser", label: "screenshot" });
-        browserMs += Date.now() - t;
-      } catch {}
+        try {
+          const shot = await worker.request("screenshot", session, AbortSignal.timeout(10_000));
+          const shotPath = typeof shot?.path === "string" ? shot.path.trim() : "";
+          if (shotPath) {
+            screenshot = shotPath;
+            screenshotError = undefined;
+          } else {
+            screenshotError = "worker returned empty screenshot path";
+          }
+          trace.push({ at_ms: t - started, ms: Date.now() - t, kind: "browser", label: "screenshot" });
+          browserMs += Date.now() - t;
+        } catch (err) {
+          screenshotError = String((err as Error)?.message || err).slice(0, 160);
+          trace.push({ at_ms: t - started, ms: Date.now() - t, kind: "browser", label: "screenshot (failed)" });
+          browserMs += Date.now() - t;
+        }
+      }
     }
     return {
       status, answer: "", evidence: [], steps, url: finalUrl, title: view.title || undefined, screenshot,
+      ...(screenshotError && !screenshot ? { screenshot_error: screenshotError } : {}),
       ...(files.length ? { files } : {}),
       ...(switched ? { planner_switched: switched } : {}),
       ...(lastOpen && lastOpen.doc === view.doc ? { last_open: lastOpen } : {}),

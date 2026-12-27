@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { message, register } from './fixtures/extension.mjs';
 
 const Y = new Date().getFullYear();
@@ -444,4 +447,74 @@ test('research tool guidance requires keywords for all four queries and restrict
  assert.match(tool.description, /q1-q3 run on 4get, q4 runs on Google/);
  assert.match(tool.description, /local language/);
  assert.match(q4Desc, /Google/);
+});
+
+test('browser_intent: always attaches proof screenshot image and instructs agent to include proof even on TASK_DONE', async () => {
+ const dir = mkdtempSync(join(tmpdir(), 'browser-intent-proof-'));
+ const shotPath = join(dir, 'proof.jpg');
+ const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+ writeFileSync(shotPath, fakeJpeg);
+
+ const {worker, tools, ctx} = await setup();
+ const tool = tools.get('browser_intent');
+ assert.match(tool.description, /always captures a proof screenshot/i);
+ assert.match(tool.description, /ALWAYS include that exact \[\[image: <path>\]\] marker/i);
+
+ const page = {doc: 'p1', url: 'https://museum.example/hours', title: 'Museum', body: 'Open 09:30-17:00'};
+ worker.request = async (command) => {
+  command = command.replace(/ --early$/, '');
+  if (command === 'screenshot') return {path: shotPath};
+  if (command === 'get text') return {text: page.body};
+  if (command === 'get links') return {text: ''};
+  return page;
+ };
+ const realFetch = globalThis.fetch;
+ globalThis.fetch = async (url) => {
+  if (String(url).endsWith('/hold')) return new Response('{}');
+  return new Response(JSON.stringify({choices: [{message: {content: '{"action":"done","answer":"09:30-17:00","evidence":["Open 09:30-17:00"]}'}}]}));
+ };
+ try {
+  const rows = [];
+  const res = await tool.execute('c-proof', {url: 'https://museum.example/hours', goal: '查開放時間'}, undefined,
+   (u) => rows.push(u.details.message), {...ctx, model: undefined});
+  assert.equal(res.details.status, 'TASK_DONE');
+  assert.equal(res.details.screenshot, shotPath);
+  assert.equal(res.content.length, 2, 'TASK_DONE must attach the proof screenshot image');
+  assert.match(res.content[0].text, new RegExp(`截圖證明：\\[\\[image: ${shotPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\]\\]`));
+  assert.match(res.content[0].text, /回覆要求：.*務必在回覆中附上這張截圖證明/);
+  assert.deepEqual(res.content[1], {type: 'image', data: fakeJpeg.toString('base64'), mimeType: 'image/jpeg'});
+  assert.ok(rows.some((r) => r.includes('📸 截圖證明')));
+ } finally {
+  globalThis.fetch = realFetch;
+  rmSync(dir, {recursive: true, force: true});
+ }
+});
+
+test('browser_intent: reports screenshot failure honestly when proof capture fails', async () => {
+ const {worker, tools, ctx} = await setup();
+ const tool = tools.get('browser_intent');
+ const page = {doc: 'p2', url: 'https://museum.example/hours', title: 'Museum', body: 'Open 09:30-17:00'};
+ worker.request = async (command) => {
+  command = command.replace(/ --early$/, '');
+  if (command === 'screenshot') throw new Error('CDP closed');
+  if (command === 'get text') return {text: page.body};
+  if (command === 'get links') return {text: ''};
+  return page;
+ };
+ const realFetch = globalThis.fetch;
+ globalThis.fetch = async (url) => {
+  if (String(url).endsWith('/hold')) return new Response('{}');
+  return new Response(JSON.stringify({choices: [{message: {content: '{"action":"done","answer":"09:30-17:00","evidence":["Open 09:30-17:00"]}'}}]}));
+ };
+ try {
+  const res = await tool.execute('c-fail', {url: 'https://museum.example/hours', goal: '查開放時間'}, undefined, undefined, {...ctx, model: undefined});
+  assert.equal(res.details.status, 'TASK_DONE');
+  assert.equal(res.details.screenshot, undefined);
+  assert.match(res.details.screenshot_error ?? '', /CDP closed/);
+  assert.equal(res.content.length, 1);
+  assert.match(res.content[0].text, /截圖證明：未能取得（CDP closed）/);
+  assert.ok(!res.content[0].text.includes('[[image:'));
+ } finally {
+  globalThis.fetch = realFetch;
+ }
 });

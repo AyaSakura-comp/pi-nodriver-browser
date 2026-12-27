@@ -51,7 +51,7 @@ async function plannerFor(ctx: ExtensionContext): Promise<{ llm: LlmConfig; note
   return { llm: DEFAULT_LLM, note: `${DEFAULT_MODEL} (local default)` };
 }
 
-const DESCRIPTION = `Live browser autopilot on the shared, logged-in Chrome. Give a goal (and a start URL when you have one); it opens the page, clicks, types, selects and scrolls by itself, then returns:
+export const DESCRIPTION = `Live browser autopilot on the shared, logged-in Chrome. Give a goal (and a start URL when you have one); it opens the page, clicks, types, selects and scrolls by itself, then returns:
 - TASK_DONE: answer, with evidence quotes that were found on the final page.
 - TASK_UNVERIFIED: an answer whose quotes were not all found on the page; check it before relying on it.
 - TASK_NEEDS_INPUT: a login or verification step needs values the goal does not give; reason lists the fields. Ask the user; never invent credentials.
@@ -60,9 +60,9 @@ const DESCRIPTION = `Live browser autopilot on the shared, logged-in Chrome. Giv
 - TASK_UNSUPPORTED: a step needs something the autopilot cannot do (a system window, a browser sign-in box, a frame of another site); the site did not refuse. reason says which step is left.
 - TASK_STOPPED / TASK_FAILED: not reached; steps show how far it got.
 It can upload local files (give each file's absolute path in the goal), answer a page's confirm box, and it reports what a click does outside the page: a download or a printed page comes back as a saved file with its path, a copied text as the text.
-The result names a screenshot of where it ended; the image itself is attached when the task did not finish.`;
+Before answering, browser_intent always captures a proof screenshot of the final page, attaches the image so you can inspect it, and returns its [[image: <path>]] marker; always include that proof screenshot marker when replying to the user.`;
 
-const GUIDELINES = [
+export const GUIDELINES = [
   "When the user asks to use the browser or to act on a website (用瀏覽器、打開網站、幫我點/登入/填表/操作), call browser_intent, not research.",
   "browser_intent takes {url?, goal}: put what to find or do and every constraint in the goal (e.g. \"price of the single unit, not a bundle; do not add to cart\"). The autopilot does the clicking; one call per user goal.",
   "Always pass url when the user gives a URL (including short/share links like maps.app.goo.gl or booking.com/Share-...) or asks to open a new page or site; omitting url leaves the browser on the previous task's page without navigating. Omit url only to continue on the exact page this conversation's last browser task ended on (login steps, follow-ups, screenshots).",
@@ -71,7 +71,7 @@ const GUIDELINES = [
   "To upload a file, write its absolute local path in the goal (\"upload /home/me/photo.jpg as the print file\"); only paths written in the goal can be uploaded.",
   "Files the task downloaded or saved are listed under 檔案 with their paths: to send one to the user include [[file: <path>]].",
   "TASK_DONE answers are already checked against the page: answer from them right away instead of calling again to re-check.",
-  "To send the final screenshot to the user, include the returned [[image: <path>]] marker in your reply.",
+  "Every browser_intent result captures a proof screenshot before returning and provides a [[image: <path>]] marker. When answering the user from browser_intent, ALWAYS include that exact [[image: <path>]] marker in your reply as visual proof (or explain plainly if screenshot capture failed).",
 ];
 
 // What the conversation's model should do with each stop, said where it reads the result
@@ -95,7 +95,15 @@ const HEAD: Record<string, string> = {
   TASK_FAILED: "❌ 任務失敗",
 };
 
-function summary(result: TaskResult, goal: string, planner: string): string {
+function screenshotMimeType(path: string, bytes: Buffer): string {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return "image/png";
+  }
+  if (/\.png$/i.test(path)) return "image/png";
+  return "image/jpeg";
+}
+
+export function summary(result: TaskResult, goal: string, planner: string): string {
   const lines = [`${HEAD[result.status] ?? result.status}：${goal}`];
   if (result.answer) lines.push("", result.answer);
   if (result.reason) lines.push("", `原因：${result.reason}`);
@@ -103,10 +111,31 @@ function summary(result: TaskResult, goal: string, planner: string): string {
   if (result.steps.length) lines.push("", "步驟：", ...result.steps.map((s, i) => `${i + 1}. ${s}`));
   if (result.files?.length) lines.push("", "檔案：", ...result.files.map((file) => `- ${file}`));
   if (result.url) lines.push("", `目前頁面：${result.title || ""} ${result.url}`);
-  if (result.screenshot) lines.push(`截圖：[[image: ${result.screenshot}]]`);
+  if (result.screenshot) {
+    lines.push(`截圖證明：[[image: ${result.screenshot}]]`);
+    lines.push(`回覆要求：回答使用者時，請務必在回覆中附上這張截圖證明（保留原樣標記 [[image: ${result.screenshot}]]）作為佐證。`);
+  } else {
+    const why = result.screenshot_error ? `（${result.screenshot_error}）` : "（無開啟中的頁面）";
+    lines.push(`截圖證明：未能取得${why}；回覆使用者時請如實說明未能附上截圖證明。`);
+  }
   const waited = result.wait_ms > 2000 ? `，其中 ${(result.wait_ms / 1000).toFixed(0)}s 在等模型空檔` : "";
   lines.push(`（${(result.elapsed_ms / 1000).toFixed(1)}s${waited}；規劃模型 ${planner}）`);
   return lines.join("\n");
+}
+
+export function buildBrowserIntentContent(result: TaskResult, goal: string, planner: string): any[] {
+  const content: any[] = [{ type: "text" as const, text: summary(result, goal, planner) }];
+  if (result.screenshot) {
+    try {
+      const bytes = readFileSync(result.screenshot);
+      content.push({
+        type: "image" as const,
+        data: bytes.toString("base64"),
+        mimeType: screenshotMimeType(result.screenshot, bytes),
+      });
+    } catch {}
+  }
+  return content;
 }
 
 export default function registerBrowserIntent(pi: ExtensionAPI, worker: WorkerLike) {
@@ -163,16 +192,9 @@ export default function registerBrowserIntent(pi: ExtensionAPI, worker: WorkerLi
         if (queues.get(session) === settled) queues.delete(session);
       });
       const details = { ...result, planner: result.planner_switched ? `${note} → ${DEFAULT_MODEL} (fallback)` : note };
-      // The summary says everything the model needs (the same fields as JSON after it doubled the
-      // result's size); details carry the fields for the UI. A finished task's answer was checked
-      // against the pages, so its screenshot is named, not attached: an image costs the
-      // conversation's model an encode and its tokens.
-      const content: any[] = [{ type: "text" as const, text: summary(result, goal, note) }];
-      if (result.screenshot && result.status !== "TASK_DONE") {
-        try {
-          content.push({ type: "image" as const, data: readFileSync(result.screenshot).toString("base64"), mimeType: "image/jpeg" });
-        } catch {}
-      }
+      // Always capture and attach the final proof screenshot (including TASK_DONE) so the
+      // conversation agent inspects visual proof before answering and includes [[image: <path>]].
+      const content = buildBrowserIntentContent(result, goal, note);
       return { content, details };
     },
   });
