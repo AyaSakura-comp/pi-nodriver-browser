@@ -6,6 +6,7 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, keyText, truncateHead
 import { Type } from "typebox";
 import { Text } from "@earendil-works/pi-tui";
 import registerBrowserIntent from "./browser-intent-tool.ts";
+import registerDeepResearch from "./deep-research-tool.ts";
 import { activityMessage, activityView, siteLines, type ResearchView } from "./research-activity.ts";
 import { SOCKET, WorkerClient, startWorker } from "./worker-launch.ts";
 
@@ -22,7 +23,7 @@ function parseGettimeValue(value: string): number | undefined {
 }
 
 // Follow-up lookups after research, and when a user message unlocks them.
-const FOLLOW_UP_LOOKUPS = new Set(["crawl", "google_search", "fetch_image", "fetch_images", "research", "browser_intent"]);
+const FOLLOW_UP_LOOKUPS = new Set(["crawl", "google_search", "fetch_image", "fetch_images", "research", "deep_research", "browser_intent"]);
 const USER_WANTS_MORE = /https?:\/\/|google|谷歌|crawl|爬|image|圖|照片|再查|再搜|多查|更多|再研究|深入|深度|deep|browser|瀏覽|打開|開啟|網站|網頁|點擊|點開|點進|點選/i;
 const USER_WANTS_GOOGLE = /google|谷歌|估狗/i;
 const USER_GAVE_URL_OR_CRAWL = /https?:\/\/|crawl|爬/i;
@@ -175,6 +176,11 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
   const newTurn = (asked = "", more = false, depth = false): Turn =>
     ({ asked, more, depth, researched: false, answered: false, intentUsed: false, imageTask: false, blocks: 0 });
   const turnOf = (sid: string) => turns.get(sid) ?? turns.set(sid, newTurn()).get(sid)!;
+  registerDeepResearch(toolApi, worker, {
+    placeMapRule,
+    currentYearQuery,
+    getUserAsked: (sid) => turnOf(sid).asked,
+  });
   const guarded = (turn: Turn, tool: string, cfg: BrowserConfig = config()) =>
     FOLLOW_UP_LOOKUPS.has(tool)
     && (cfg.crawlGuards || tool !== "crawl")
@@ -191,7 +197,7 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
   });
 
   pi.on("tool_result", (event, ctx) => {
-    if (event.toolName !== "research") return;
+    if (event.toolName !== "research" && event.toolName !== "deep_research") return;
     const turn = turnOf(sessionId(ctx));
     turn.researched = true;
     if (!event.isError) turn.answered = true;
@@ -334,7 +340,7 @@ export default function (pi: ExtensionAPI, worker: WorkerClient = new WorkerClie
     label: "Budgeted research",
     description: "Web research, the default and only web search tool unless the user explicitly asks for Google: runs your keyword queries (q1-q3 on 4get + q4 on Google, so Google results are already included), resolves and deduplicates result URLs, crawls them in parallel in search order, and returns verbatim source-labelled evidence passages for your answer. You only choose what to search; everything else is fixed by the tool.",
     promptGuidelines: [
-      "research is the default tool for any question needing web or current information (events, news, prices, schedules, facts, docs). Call it once, before any other search tool.",
+      "research is the default tool for any question needing web or current information (events, news, prices, schedules, facts, docs). Call it once, before any other search tool. When the user explicitly asks for 深度搜尋 / 深度研究 / deep research, call deep_research instead.",
       "research already runs its own Google query. Never add google_search (or browser google-search) to get Google results, to supplement research, or as a fallback when research fails or comes back thin; those are reserved for a user who explicitly says Google (e.g. 「用 Google 搜」).",
       "For research queries, use the latest browser-date-context Today line for the local date; turn 今天/明天/這禮拜/週末 into concrete YYYY-MM-DD dates. Use gettime when exact current time is needed.",
       initialCrawlGuards
