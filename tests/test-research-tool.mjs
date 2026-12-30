@@ -318,8 +318,8 @@ test('in piweb and Discord the closing line also asks for a ```map block, as it 
   process.env.PIWEB_CHANNEL_JID = 'web:life';
   await ask('[Web user: web]\n民雄附近哪裡有觀光工廠');
   const inPiweb = (await research('c1')).content[0].text;
-  assert.match(inPiweb, /\nAnswer it now, breadth first: [^\n]* If the answer names places someone can go to, put a ```map block right before your closing line listing every one of them, one per line as `name \| address`[^\n]*\n$/,
-   'the last line of the packet asks for the map block');
+  assert.match(inPiweb, /\nAnswer it now, breadth first: [^\n]* Only if THIS answer names concrete physical places someone can visit, put a ```map block right before your closing line listing them, one per line as `name \| address`[^\n]*omit the ```map block completely[^\n]*\n$/,
+   'the last line of the packet asks for the map block only when places exist and forbids placeholders');
   await ask('[Web user: web]\n詳細介紹民雄金桔觀光工廠');
   assert.match((await research('c2')).content[0].text, /\nAnswer it now, in depth: [^\n]*```map block[^\n]*\n$/, 'in depth too');
   delete process.env.PIWEB_CHANNEL_JID;

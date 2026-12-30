@@ -46,7 +46,7 @@ const PICKS_ITEM = /<quoted_selection>|這個|這家|這間|這場|這款|這項
 // closes the evidence, read last: in Pi's system prompt alone it lost to the closing rules
 // here (Life, 2026-11-28, 「民雄附近哪裡有觀光工廠」: street addresses, no map; then
 // 「不能只用 extension 的 prompt guide 他就好了嗎？像是圖片也是啊」).
-const PIWEB_MAP_RULE = " If the answer names places someone can go to, put a ```map block right before your closing line listing every one of them, one per line as `name | address`: the venue's own name, then its street address when the evidence gives one, else the name alone; it is drawn as a map.";
+const PIWEB_MAP_RULE = " Only if THIS answer names concrete physical places someone can visit, put a ```map block right before your closing line listing them, one per line as `name | address`: the venue's own name, then its street address when the evidence gives one, else the name alone; it is drawn as a map. If this answer has no physical places to visit, omit the ```map block completely — never output an empty block or placeholders like `無` / `None`.";
 const drawsMaps = () => Boolean(process.env.PIWEB_CHANNEL_JID || process.env.PIWEB_REPLY_GUIDANCE?.includes("`map`"));
 const placeMapRule = () => (drawsMaps() ? PIWEB_MAP_RULE : "");
 
