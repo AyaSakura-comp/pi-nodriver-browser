@@ -128,6 +128,13 @@ export interface ResearchWorkerLike {
   ): Promise<WorkerResponse>;
 }
 
+export type LlmCompleter = (
+  systemPrompt: string,
+  userPrompt: string,
+  maxTokens: number,
+  signal?: AbortSignal,
+) => Promise<string>;
+
 export interface DeepResearchOptions {
   question: string;
   seedQueries?: string[];
@@ -140,6 +147,8 @@ export interface DeepResearchOptions {
   clock: { iso: string; timezone: string };
   worker: ResearchWorkerLike;
   llm: LlmConfig;
+  /** Optional native Pi ModelRegistry completer (supports Codex, Anthropic, OpenAI Responses, Gemini, etc.). */
+  completeText?: LlmCompleter;
   fallbackLlm?: LlmConfig;
   embedConfig?: EmbedConfig;
   signal?: AbortSignal;
@@ -378,8 +387,9 @@ async function callLlmJson(
   userPrompt: string,
   signal: AbortSignal | undefined,
   maxTokens = 1400,
+  completeText?: LlmCompleter,
 ): Promise<Record<string, any> | undefined> {
-  const runOnce = async (target: LlmConfig): Promise<Record<string, any> | undefined> => {
+  const runHttp = async (target: LlmConfig): Promise<Record<string, any> | undefined> => {
     const body: Record<string, unknown> = {
       model: target.model,
       messages: [
@@ -410,15 +420,28 @@ async function callLlmJson(
     return parseJsonObject(text);
   };
 
-  try {
-    const parsed = await runOnce(llm);
-    if (parsed) return parsed;
-  } catch (err) {
-    if (signal?.aborted) throw err;
-  }
-  if (fallbackLlm && (fallbackLlm.endpoint !== llm.endpoint || fallbackLlm.model !== llm.model)) {
+  if (completeText) {
     try {
-      return await runOnce(fallbackLlm);
+      const timeout = AbortSignal.timeout(45_000);
+      const mergedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      const text = await completeText(systemPrompt, userPrompt, maxTokens, mergedSignal);
+      const parsed = parseJsonObject(text);
+      if (parsed) return parsed;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    }
+  } else {
+    try {
+      const parsed = await runHttp(llm);
+      if (parsed) return parsed;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    }
+  }
+
+  if (fallbackLlm && (completeText || fallbackLlm.endpoint !== llm.endpoint || fallbackLlm.model !== llm.model)) {
+    try {
+      return await runHttp(fallbackLlm);
     } catch (err) {
       if (signal?.aborted) throw err;
     }
@@ -565,6 +588,7 @@ async function routeTopic(
   llm: LlmConfig,
   fallbackLlm: LlmConfig | undefined,
   signal: AbortSignal | undefined,
+  completeText?: LlmCompleter,
 ): Promise<{ decision: "continue" | "new"; topicId?: string; title: string; reason: string }> {
   const explicit = ragTopic?.trim();
   if (explicit) {
@@ -595,7 +619,7 @@ async function routeTopic(
     .join("\n");
 
   const userPrompt = `Existing session RAG topics:\n${catalog}\n\nNew deep research request:\n${question}`;
-  const parsed = await callLlmJson(llm, fallbackLlm, systemPrompt, userPrompt, signal, 300);
+  const parsed = await callLlmJson(llm, fallbackLlm, systemPrompt, userPrompt, signal, 300, completeText);
 
   if (parsed && parsed.decision === "continue" && typeof parsed.topic_id === "string") {
     const found = existingTopics.find((t) => t.id === parsed.topic_id);
@@ -625,6 +649,7 @@ async function planInitialSeeds(
   llm: LlmConfig,
   fallbackLlm: LlmConfig | undefined,
   signal: AbortSignal | undefined,
+  completeText?: LlmCompleter,
 ): Promise<{ title?: string; seeds: Array<{ query: string; angle: string; priority: number }> }> {
   const systemPrompt =
     "You are a Deep Research BFS Seed Planner. Generate high-signal, orthogonal search keyword queries to kick off depth-0 of a BFS priority queue.\n" +
@@ -645,7 +670,7 @@ async function planInitialSeeds(
     `Generate EXACTLY ${breadth} orthogonal, non-overlapping depth-0 keyword queries (one per angle, no near-duplicates).` +
     existingContext;
 
-  const parsed = await callLlmJson(llm, fallbackLlm, systemPrompt, userPrompt, signal, 700);
+  const parsed = await callLlmJson(llm, fallbackLlm, systemPrompt, userPrompt, signal, 700, completeText);
   const seeds: Array<{ query: string; angle: string; priority: number }> = [];
   if (Array.isArray(parsed?.queries)) {
     for (const q of parsed.queries) {
@@ -691,6 +716,7 @@ async function reflectWave(
   llm: LlmConfig,
   fallbackLlm: LlmConfig | undefined,
   signal: AbortSignal | undefined,
+  completeText?: LlmCompleter,
 ): Promise<ReflectionOutput> {
   const systemPrompt =
     "You are the Deep Research BFS Reflector & Priority Queue Manager.\n" +
@@ -743,7 +769,7 @@ async function reflectWave(
     `Currently queued in Priority Queue:\n${waitingBlock || "(empty)"}\n\n` +
     `Already searched queries (do NOT repeat): ${JSON.stringify(visitedSample)}`;
 
-  const parsed = await callLlmJson(llm, fallbackLlm, systemPrompt, userPrompt, signal, 2400);
+  const parsed = await callLlmJson(llm, fallbackLlm, systemPrompt, userPrompt, signal, 2400, completeText);
 
   const waveFindings: ReflectionOutput["waveFindings"] = [];
   if (Array.isArray(parsed?.wave_findings)) {
@@ -813,6 +839,7 @@ async function backtrackAndConsolidate(
   llm: LlmConfig,
   fallbackLlm: LlmConfig | undefined,
   signal: AbortSignal | undefined,
+  completeText?: LlmCompleter,
 ): Promise<{ backtrackSummary: string; topicSummary: string; retrievalQueries: string[] }> {
   const nodes = topic.state.tree;
   const childrenByParent = new Map<string, TreeNode[]>();
@@ -873,7 +900,7 @@ async function backtrackAndConsolidate(
     `BFS exploration tree (depth 0 -> deepest):\n${treeDump}\n\n` +
     `Unresolved gaps: ${JSON.stringify(topic.state.gaps.slice(0, 6))}`;
 
-  const parsed = await callLlmJson(llm, fallbackLlm, systemPrompt, userPrompt, signal, 1500);
+  const parsed = await callLlmJson(llm, fallbackLlm, systemPrompt, userPrompt, signal, 1500, completeText);
   const backtrackSummary =
     typeof parsed?.backtrack_summary === "string" && parsed.backtrack_summary.trim()
       ? parsed.backtrack_summary.trim()
@@ -954,7 +981,7 @@ class CumulativeView {
 // Formatting the BFS tree & final RAG evidence packet
 // ---------------------------------------------------------------------------
 
-function formatTree(nodes: TreeNode[]): string {
+export function formatTree(nodes: TreeNode[]): string {
   if (!nodes.length) return "(無探索節點)";
   const lines: string[] = [];
   const children = new Map<string | null, TreeNode[]>();
@@ -1007,7 +1034,7 @@ export async function runDeepResearch(opts: DeepResearchOptions): Promise<DeepRe
   // 1. Open Session RAG Store & route to existing topic vs new topic (pure LLM semantic decision).
   const store = new SessionRagStore(opts.sessionDir, opts.sessionId, opts.embedConfig);
   const existingTopics = store.listTopics();
-  const routed = await routeTopic(question, existingTopics, opts.ragTopic, opts.llm, opts.fallbackLlm, opts.signal);
+  const routed = await routeTopic(question, existingTopics, opts.ragTopic, opts.llm, opts.fallbackLlm, opts.signal, opts.completeText);
 
   let topic: TopicRag;
   let topicAction: "created" | "continued";
@@ -1046,6 +1073,7 @@ export async function runDeepResearch(opts: DeepResearchOptions): Promise<DeepRe
     opts.llm,
     opts.fallbackLlm,
     opts.signal,
+    opts.completeText,
   );
   if (topicAction === "created" && planned.title && !opts.ragTopic) {
     topic.state.title = planned.title;
@@ -1191,6 +1219,7 @@ export async function runDeepResearch(opts: DeepResearchOptions): Promise<DeepRe
       opts.llm,
       opts.fallbackLlm,
       opts.signal,
+      opts.completeText,
     );
 
     // Record TreeNodes for this wave.
@@ -1270,7 +1299,7 @@ export async function runDeepResearch(opts: DeepResearchOptions): Promise<DeepRe
 
   // 4. Upward Backtrack ("再走回來"): roll up leaves -> root, consolidate, and retrieve from full Topic RAG.
   emit(`🔁 開始回溯 BFS 樹（共 ${wavesCompleted} 層、${topic.documents.length} 頁、${topic.chunks.length} 筆 RAG 片段）並檢索最終證據`);
-  const consolidated = await backtrackAndConsolidate(question, topic, opts.llm, opts.fallbackLlm, opts.signal);
+  const consolidated = await backtrackAndConsolidate(question, topic, opts.llm, opts.fallbackLlm, opts.signal, opts.completeText);
   topic.state.summary = consolidated.topicSummary;
   topic.state.nextNodeSeq = pq.sequence;
   topic.saveAll();
@@ -1343,7 +1372,7 @@ export async function runDeepResearch(opts: DeepResearchOptions): Promise<DeepRe
     `1. Synthesize a thorough, well-structured Deep Research report grounded strictly in the retrieved RAG passages and backtrack synthesis above — do NOT call research/crawl/google_search again unless the user explicitly asks.`,
     `2. Cite every key fact, number, claim, and comparison inline with [來源](URL) using exact URLs from the passages above.`,
     `3. Highlight cross-source corroboration, contradictions or caveats uncovered at deeper BFS levels, and clearly state what remains uncertain or in the open gaps.`,
-    `4. Briefly mention the remaining high-priority leads saved in this session's RAG so the user can ask to dig even deeper on the same topic (which will resume from this RAG & priority queue) or switch to a new topic.`,
+    `4. Full crawled knowledge (${topic.documents.length} docs / ${topic.chunks.length} chunks) is persisted in this session's RAG (\`${topic.state.id}\`). In follow-up turns, use \`rag_search\` to query specific details, quotes, URLs, or other topics directly from this session's RAG without re-crawling the web; or run \`deep_research\` again to dig deeper from the remaining Priority Queue leads.`,
   );
 
   const packet = packetParts.join("\n");

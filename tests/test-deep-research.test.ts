@@ -516,6 +516,84 @@ test("extension registers deep_research beside research, honors guards, and stre
   await fire("tool_result", { toolName: "deep_research", isError: false, content: [{ type: "text", text: "ok" }] }, ctx);
   const afterDr = (await fire("tool_call", { toolName: "google_search", input: { searches: [{ direction: "d", query: "q" }] } }, ctx)) ?? {};
   assert.equal(afterDr.block, true);
+
+  // rag_search is registered beside deep_research, NEVER blocked by RESEARCH_DONE_GUARD,
+  // and lets the main session list & query the persisted session RAG with zero web crawling!
+  assert.ok(tools.has("rag_search"), "rag_search registered for main session RAG retrieval");
+  const ragGuard = (await fire("tool_call", { toolName: "rag_search", input: { query: "BFS" } }, ctx)) ?? {};
+  assert.equal(ragGuard.block, undefined, "rag_search is local read-only retrieval, never blocked");
+
+  const ragTool = tools.get("rag_search")!;
+  const listRes = await ragTool.execute("rag-list", { list_topics: true, include_tree: true }, new AbortController().signal, undefined, ctx);
+  assert.match(listRes.content[0].text, /Ext Deep Research/);
+  assert.equal(listRes.details.topicCount, 1);
+
+  const queryRes = await ragTool.execute("rag-q", { query: "deep research BFS", top_k: 5 }, new AbortController().signal, undefined, ctx);
+  assert.match(queryRes.content[0].text, /https:\/\/ext\.example\.com\/guide/);
+  assert.equal(queryRes.details.hitCount, 1);
+});
+
+test("non-openai-completions Pi models (Codex, Anthropic, ModelCorp Responses) run natively via ctx.modelRegistry.complete without hardcoded local endpoint", async () => {
+  const sessionDir = makeTempDir("pi-dr-native-");
+  const fakeWorker = {
+    async research() {
+      return {
+        id: 1,
+        ok: true,
+        text: "## [s1] Codex Doc — https://codex.example.com/spec\nNative modelRegistry.complete works across all Pi providers.\n",
+      };
+    },
+  };
+  const { tools } = await register({ worker: fakeWorker });
+  const dr = tools.get("deep_research")!;
+
+  const nativeReplies = [
+    JSON.stringify({ title: "Native Model Test", queries: [{ query: "native provider test", angle: "a", priority: 95 }] }),
+    JSON.stringify({
+      new_queries: [],
+      wave_findings: [{ node_id: "n1", summary: "Native worked", key_facts: ["works [https://codex.example.com/spec]"], entities: [] }],
+      reprioritize: [],
+      gaps: [],
+      sufficient: true,
+    }),
+    JSON.stringify({
+      backtrack_summary: "- Verified via native ModelRegistry.complete",
+      topic_summary: "Native provider test summary",
+      retrieval_queries: ["native provider test"],
+    }),
+  ];
+  let nativeCalls = 0;
+  const realFetch = globalThis.fetch;
+  try {
+    // Make fetch throw to PROVE no hardcoded local HTTP endpoint is called when ctx.modelRegistry.complete succeeds!
+    globalThis.fetch = (async () => {
+      throw new Error("should not call local HTTP endpoint when native complete succeeds");
+    }) as typeof fetch;
+
+    const ctx = {
+      sessionManager: { getSessionId: () => "native-1", getSessionDir: () => sessionDir, getBranch: () => [] },
+      getContextUsage: () => ({ tokens: 1000, contextWindow: 200000 }),
+      model: { provider: "openai-codex", id: "gpt-5.6-sol", api: "openai-codex-responses" },
+      modelRegistry: {
+        async complete(_model: unknown, _context: unknown, _opts: unknown) {
+          nativeCalls++;
+          return { content: [{ type: "text", text: nativeReplies.shift() ?? "{}" }] };
+        },
+      },
+    };
+    const res = await dr.execute(
+      "call-native",
+      { topic: "測試切換到 Codex/Claude 模型", max_depth: 1, breadth: 1 },
+      new AbortController().signal,
+      undefined,
+      ctx,
+    );
+    assert.equal(nativeCalls, 3, "seed planner + wave reflector + backtrack all ran through native ctx.modelRegistry.complete");
+    assert.equal(res.details.planner, "openai-codex/gpt-5.6-sol (pi native)");
+    assert.match(res.content[0].text, /codex\.example\.com\/spec/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 test("aborting mid-BFS preserves already-ingested RAG waves and requeues running PQ items", async () => {

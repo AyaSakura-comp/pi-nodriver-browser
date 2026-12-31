@@ -451,6 +451,81 @@ export class SessionRagStore {
     manifest.activeTopicId = topic.state.id;
     this.saveManifest(manifest);
   }
+
+  /**
+   * Read-only retrieval across one or all topics in this Pi session's RAG.
+   * Used by the `rag_search` tool so the main session can query accumulated deep-research
+   * knowledge directly through the extension without re-crawling the web.
+   */
+  async searchSession(
+    query: string,
+    opts: {
+      topicId?: string;
+      topK?: number;
+      tokenBudget?: number;
+      maxPerUrl?: number;
+      maxPerHost?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<{
+    manifest: RagManifest;
+    searchedTopics: TopicRag[];
+    hits: Array<{ topicId: string; topicTitle: string; chunk: RagChunk; score: number }>;
+  }> {
+    const manifest = this.loadManifest();
+    const cleanQuery = query.trim();
+    const topK = Math.max(1, Math.min(20, Math.round(opts.topK ?? 8)));
+    const tokenBudget = opts.tokenBudget ?? 6000;
+
+    let targetSummaries = manifest.topics;
+    const filter = opts.topicId?.trim();
+    if (filter) {
+      const low = filter.toLowerCase();
+      const exact = manifest.topics.filter((t) => t.id.toLowerCase() === low || t.title.toLowerCase() === low);
+      targetSummaries = exact.length
+        ? exact
+        : manifest.topics.filter((t) => t.id.toLowerCase().includes(low) || t.title.toLowerCase().includes(low));
+    }
+
+    const searchedTopics = targetSummaries
+      .map((s) => this.openTopic(s.id))
+      .filter((t): t is TopicRag => Boolean(t));
+
+    if (!cleanQuery || !searchedTopics.length) {
+      return { manifest, searchedTopics, hits: [] };
+    }
+
+    const perTopicHits = await Promise.all(
+      searchedTopics.map(async (topic) => {
+        const res = await topic.retrieve([cleanQuery], {
+          topK,
+          tokenBudget,
+          maxPerUrl: opts.maxPerUrl ?? 2,
+          maxPerHost: opts.maxPerHost ?? 4,
+          signal: opts.signal,
+        });
+        return res.map((h) => ({
+          topicId: topic.state.id,
+          topicTitle: topic.state.title,
+          chunk: h.chunk,
+          // Slight tie-breaker preference for the session's active topic when scores match.
+          score: h.score * (topic.state.id === manifest.activeTopicId ? 1.05 : 1.0),
+        }));
+      }),
+    );
+
+    const merged = perTopicHits.flat().sort((a, b) => b.score - a.score);
+    const selected: Array<{ topicId: string; topicTitle: string; chunk: RagChunk; score: number }> = [];
+    let usedTokens = 0;
+    for (const hit of merged) {
+      if (selected.length >= topK) break;
+      if (usedTokens + hit.chunk.tokens > tokenBudget && selected.length > 0) continue;
+      selected.push(hit);
+      usedTokens += hit.chunk.tokens;
+    }
+
+    return { manifest, searchedTopics, hits: selected };
+  }
 }
 
 /** One topic's persistent RAG (documents, chunks, BFS tree, and priority queue). */
