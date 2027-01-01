@@ -23,29 +23,47 @@ READY_JS = ("[document.readyState, document.body ? document.body.innerText.lengt
 FIRST_QUIET = 0.2   # how long a loaded page has stood at wait_ready's first look
 
 # Resolve a snapshot ref to viewport coordinates for a real mouse click.
-TARGET_JS = r'''((ref) => {
+# Avoid scrolling an element that is already visible and hittable: forcing
+# scrollIntoView({block: 'center'}) on floating popups / autocomplete options
+# shifts containers that re-anchor on the next frame (Google Maps jumped 24px
+# up and snapped back 1px past the option, landing on the listbox padding).
+TARGET_JS = r'''((ref, allowScroll = true) => {
   const el = window.__pi?.refs?.get(ref);
   if (!el) return {error: 'stale'};
   if (!el.isConnected) return {error: 'detached'};
-  el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
-  const r = el.getBoundingClientRect();
-  let x = r.left + r.width / 2, y = r.top + r.height / 2;
-  let win = el.ownerDocument.defaultView;
-  while (win && win.frameElement) {
-    const f = win.frameElement.getBoundingClientRect();
-    x += f.left; y += f.top; win = win.parent;
-  }
-  let hit = false;
-  if (r.width > 0 && r.height > 0 && el.ownerDocument === document) {
-    const at = document.elementFromPoint(x, y);
-    hit = !!at && (at === el || el.contains(at) || (at.closest && at.closest('label') && at.closest('label').control === el));
-  } else if (r.width > 0 && r.height > 0) {
-    hit = true;
+  const measure = () => {
+    const r = el.getBoundingClientRect();
+    const ownCx = r.left + r.width / 2, ownCy = r.top + r.height / 2;
+    let x = ownCx, y = ownCy;
+    let win = el.ownerDocument.defaultView;
+    const inOwn = r.width > 0 && r.height > 0
+      && ownCx >= 0 && ownCx <= (win ? win.innerWidth : window.innerWidth)
+      && ownCy >= 0 && ownCy <= (win ? win.innerHeight : window.innerHeight);
+    while (win && win.frameElement) {
+      const f = win.frameElement.getBoundingClientRect();
+      x += f.left; y += f.top; win = win.parent;
+    }
+    const inView = inOwn && x >= 0 && x <= window.innerWidth && y >= 0 && y <= window.innerHeight;
+    let hit = false;
+    if (inView) {
+      const at = el.ownerDocument === document
+        ? document.elementFromPoint(x, y)
+        : el.ownerDocument.elementFromPoint(ownCx, ownCy);
+      hit = !!at && (at === el || el.contains(at) || (at.closest && at.closest('label') && at.closest('label').control === el));
+    }
+    return {x, y, hit};
+  };
+  let pos = measure();
+  let scrolled = false;
+  if (allowScroll && !pos.hit) {
+    el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+    scrolled = true;
+    pos = measure();
   }
   const tag = el.tagName.toLowerCase();
   const anchor = el.closest ? el.closest('a[href]') : null;
-  return {x, y, hit, tag, type: (el.type || '').toLowerCase(), editable: el.isContentEditable,
-          href: anchor ? anchor.getAttribute('href') || '' : ''};
+  return {x: pos.x, y: pos.y, hit: pos.hit, scrolled, tag, type: (el.type || '').toLowerCase(),
+          editable: el.isContentEditable, href: anchor ? anchor.getAttribute('href') || '' : ''};
 })'''
 
 # Where a file for `ref` can go when clicking it opened no file chooser: the ref's own file
@@ -87,7 +105,11 @@ JS_CLICK = r'''((ref) => {
 FOCUS_JS = r'''((ref) => {
   const el = window.__pi?.refs?.get(ref);
   if (!el || !el.isConnected) return {error: 'stale'};
-  el.scrollIntoView({block: 'center', behavior: 'instant'});
+  const r = el.getBoundingClientRect();
+  const win = el.ownerDocument.defaultView || window;
+  if (r.top < 0 || r.bottom > win.innerHeight || r.left < 0 || r.right > win.innerWidth) {
+    el.scrollIntoView({block: 'center', behavior: 'instant'});
+  }
   el.focus();
   if (typeof el.select === 'function') { try { el.select(); } catch (e) {} }
   else if (el.isContentEditable) {
@@ -452,6 +474,13 @@ class Tab:
         target = await self.call(TARGET_JS, ref)
         if not target or target.get('error'):
             raise StaleRef(f'{ref} is not on the page any more; take a new snapshot')
+        if target.get('scrolled'):
+            # Let scroll-snap / sticky / floating-anchor listeners finish repositioning
+            # before clicking, then re-measure without scrolling a second time.
+            await asyncio.sleep(0.05)
+            target = await self.call(TARGET_JS, ref, False)
+            if not target or target.get('error'):
+                raise StaleRef(f'{ref} is not on the page any more; take a new snapshot')
         if OTHER_APP.match(target.get('href') or ''):
             # Chrome hands these to xdg-open, which opens a system window ("Select Application").
             raise PageError(f"not clicked: this link opens another program, not a page ({target['href'][:200]})")
