@@ -648,8 +648,11 @@ class BrowserService:
             path = await tab.screenshot(DOWNLOADS / safe_name(session_id, 80) / name)
             return {'action': 'screenshot', 'path': str(path), 'screenshot': str(path), 'text': f'Screenshot: {path}'}
         if action == 'scroll':
-            await tab.scroll(args[0] if args else 'down')
-            await tab.wait_ready(3, quiet=0.4)
+            direction = args[0] if args else 'down'
+            ref = args[1] if len(args) > 1 else None
+            started = time.monotonic()
+            await tab.scroll(direction, ref=ref)
+            await tab.wait_ready(4, quiet=0.4, data_since=started)
             return await self.page_result(session_id, tab, action='scroll')
         before = await tab.ready_state() if action in ('click', 'type', 'select', 'press', 'upload') else None
         # --ok: a confirm box this action opens is answered OK (otherwise Cancel).

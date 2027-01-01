@@ -1062,3 +1062,47 @@ test("finish retries transient screenshot failure once and records screenshot_er
     globalThis.fetch = realFetch;
   }
 });
+
+test("scroll passes optional ref to target a specific pane and rejects unknown refs", async () => {
+  const seenCommands: string[] = [];
+  const page1 = PAGE('[e1] button "Verny Park"\n[e2] button "Raikoji"');
+  const page2 = PAGE('[e1] button "Verny Park"\n[e2] button "Raikoji"\n[e3] button "Mikasa"');
+  let scrolled = false;
+  const worker = {
+    async request(command: string) {
+      command = command.replace(/ --early$/, "");
+      seenCommands.push(command);
+      if (command === "screenshot") return { path: "/tmp/scroll-proof.jpg" };
+      if (command === "get text") return { text: page2 };
+      if (command.startsWith("scroll ")) {
+        scrolled = true;
+        return { doc: "d1", url: "https://maps.example/list", title: "List", snapshot: page2 };
+      }
+      return { doc: "d1", url: "https://maps.example/list", title: "List", snapshot: scrolled ? page2 : page1 };
+    },
+  };
+  const replies = [
+    '{"action":"scroll","direction":"down","ref":"e999"}',
+    '{"action":"scroll","direction":"down","ref":"e1"}',
+    '{"action":"done","answer":"Loaded Mikasa","evidence":["Mikasa"]}',
+  ];
+  let step = 0;
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      choices: [{ message: { content: replies[step++] } }],
+    }))) as typeof fetch;
+    const res = await runBrowserTask({
+      goal: "捲動清單看下一個地點",
+      url: "https://maps.example/list",
+      session: "t-scroll-ref",
+      worker,
+      llm: { endpoint: "http://llm/chat", model: "m", local: true },
+    });
+    assert.equal(res.status, "TASK_DONE");
+    assert.ok(seenCommands.includes("scroll down e1"), `expected scroll down e1, got ${JSON.stringify(seenCommands)}`);
+    assert.ok(!seenCommands.includes("scroll down e999"), "unknown ref must not be sent to worker");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

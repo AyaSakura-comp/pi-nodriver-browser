@@ -167,20 +167,120 @@ SELECT_JS = r'''((ref, wanted) => {
   return {selected: option.text.trim()};
 })'''
 
-SCROLL_JS = r'''((where) => {
-  const s = document.scrollingElement || document.documentElement;
-  let best = s;
-  if (s.scrollHeight <= innerHeight + 2) {
-    let area = 0;
-    for (const el of document.querySelectorAll('div,main,section,ul')) {
-      if (el.scrollHeight <= el.clientHeight + 2) continue;
-      const st = getComputedStyle(el);
-      if (!/(auto|scroll)/.test(st.overflowY)) continue;
-      const a = el.clientWidth * el.clientHeight;
-      if (a > area) { area = a; best = el; }
+SCROLL_TARGET_JS = r'''((direction, ref = null) => {
+  const doc = document.scrollingElement || document.documentElement;
+  const body = document.body || doc;
+  const isScrollableStyle = (el) => /(auto|scroll|overlay)/.test(getComputedStyle(el).overflowY);
+  const canDocScroll = () => {
+    if (!doc || doc.scrollHeight <= innerHeight + 2) return false;
+    return !/^(hidden|clip)$/.test(getComputedStyle(doc).overflowY)
+      && !/^(hidden|clip)$/.test(getComputedStyle(body).overflowY);
+  };
+  const canElScroll = (el) => !!el && el !== doc && el !== body
+    && el.scrollHeight > el.clientHeight + 2 && isScrollableStyle(el);
+  const canMove = (el) => {
+    if (!el) return false;
+    const ch = el === doc ? innerHeight : el.clientHeight;
+    return (direction === 'up' || direction === 'top')
+      ? el.scrollTop > 2
+      : el.scrollTop + ch < el.scrollHeight - 2;
+  };
+  const hitPoint = (el) => {
+    const r = el.getBoundingClientRect();
+    const l = Math.max(0, r.left), ri = Math.min(innerWidth, r.right);
+    const t = Math.max(0, r.top), b = Math.min(innerHeight, r.bottom);
+    const vw = ri - l, vh = b - t;
+    if (vw < 40 || vh < 40) return null;
+    const probes = [
+      [l + vw * 0.5, t + vh * 0.5],
+      [l + vw * 0.25, t + vh * 0.5],
+      [l + vw * 0.75, t + vh * 0.5],
+      [l + vw * 0.5, t + vh * 0.25],
+      [l + vw * 0.5, t + vh * 0.75],
+    ];
+    for (const [x, y] of probes) {
+      const at = document.elementFromPoint(x, y);
+      if (at && (at === el || el.contains(at))) return {x, y, area: vw * vh};
     }
+    return null;
+  };
+  const pickBest = (root) => {
+    let best = null;
+    const nodes = root ? [root, ...root.querySelectorAll('*')] : document.querySelectorAll('*');
+    for (const el of nodes) {
+      if (!canElScroll(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 80 || r.height < 80) continue;
+      const pt = hitPoint(el);
+      if (!pt) continue;
+      const movable = canMove(el) ? 1 : 0;
+      if (!best || movable > best.movable || (movable === best.movable && pt.area > best.area)) {
+        best = {el, x: pt.x, y: pt.y, area: pt.area, movable};
+      }
+    }
+    return best;
+  };
+  const finish = (el, x, y, isDoc, found) => {
+    const state = window.__pi || (window.__pi = {});
+    state.lastScrollEl = el;
+    return {
+      x, y, isDoc, found,
+      innerW: innerWidth, innerH: innerHeight,
+      clientH: isDoc ? innerHeight : (el ? el.clientHeight : innerHeight),
+      scrollTop: el ? el.scrollTop : 0,
+      scrollHeight: el ? el.scrollHeight : innerHeight,
+      canMove: canMove(el),
+    };
+  };
+
+  if (ref) {
+    const anchor = window.__pi?.refs?.get(ref);
+    if (!anchor || !anchor.isConnected) return {error: 'stale'};
+    for (let cur = anchor; cur; cur = cur.parentElement) {
+      if (canElScroll(cur)) {
+        const pt = hitPoint(cur);
+        if (pt) return finish(cur, pt.x, pt.y, false, true);
+        const r = cur.getBoundingClientRect();
+        return finish(cur, Math.max(1, Math.min(innerWidth - 1, r.left + r.width / 2)),
+          Math.max(1, Math.min(innerHeight - 1, r.top + r.height / 2)), false, true);
+      }
+    }
+    if (canDocScroll()) return finish(doc, innerWidth / 2, innerHeight / 2, true, true);
+    const r = anchor.getBoundingClientRect();
+    return finish(doc, Math.max(1, Math.min(innerWidth - 1, r.left + r.width / 2)),
+      Math.max(1, Math.min(innerHeight - 1, r.top + r.height / 2)), true, false);
   }
-  best.scrollTo({top: where === 'top' ? 0 : best.scrollHeight, behavior: 'instant'});
+
+  // Prefer a scrollable container inside an open modal dialog over the page behind it.
+  for (const dlg of document.querySelectorAll('dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]')) {
+    const r = dlg.getBoundingClientRect();
+    if (r.width < 80 || r.height < 80 || r.bottom <= 0 || r.top >= innerHeight) continue;
+    const inDlg = pickBest(dlg);
+    if (inDlg) return finish(inDlg.el, inDlg.x, inDlg.y, false, true);
+  }
+
+  // Normal scrollable document: wheel at viewport centre.
+  if (canDocScroll()) return finish(doc, innerWidth / 2, innerHeight / 2, true, true);
+
+  // Split-pane / SPA (Google Maps, Slack, Gmail): wheel over the largest visible inner scroller,
+  // avoiding non-scrollable map canvases at viewport centre.
+  const inner = pickBest(null);
+  if (inner) return finish(inner.el, inner.x, inner.y, false, true);
+
+  return finish(doc, innerWidth / 2, innerHeight / 2, true, false);
+})'''
+
+SCROLL_FALLBACK_JS = r'''((delta, prevTop, mode) => {
+  const el = window.__pi?.lastScrollEl || document.scrollingElement || document.documentElement;
+  if (!el) return false;
+  if (mode === 'top' || mode === 'bottom') {
+    el.scrollTo({top: mode === 'top' ? 0 : el.scrollHeight, behavior: 'instant'});
+    return true;
+  }
+  if (Math.abs(el.scrollTop - prevTop) > 1) return false;
+  const before = el.scrollTop;
+  el.scrollTop = before + delta;
+  return Math.abs(el.scrollTop - before) > 1;
 })'''
 
 KEYS = {
@@ -580,18 +680,26 @@ class Tab:
             'type': 'keyUp', 'key': name, 'code': code,
             'windowsVirtualKeyCode': keycode, 'nativeVirtualKeyCode': keycode}, timeout=5)
 
-    async def scroll(self, direction):
+    async def scroll(self, direction, ref=None):
         direction = direction.lower()
+        target = await self.call(SCROLL_TARGET_JS, direction, ref)
+        if not target or target.get('error'):
+            raise StaleRef(f'{ref} is not on the page any more; take a new snapshot')
         if direction in ('top', 'bottom'):
-            await self.call(SCROLL_JS, direction)
+            await self.call(SCROLL_FALLBACK_JS, 0, target.get('scrollTop', 0), direction)
+            await asyncio.sleep(0.3)
             return
-        size = await self.eval('[innerWidth, innerHeight]', timeout=5) or [1280, 640]
-        delta = size[1] * 0.8 * (-1 if direction == 'up' else 1)
-        # A wheel event at the centre scrolls whatever scroller is there (inner panes too)
-        # and triggers lazy loading the way a user does.
+        step = max(120, min(target.get('clientH') or 640, target.get('innerH') or 640) * 0.8)
+        delta = -step if direction == 'up' else step
+        x, y = target['x'], target['y']
+        await self.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y}, timeout=5)
         await self.send('Input.dispatchMouseEvent', {
-            'type': 'mouseWheel', 'x': size[0] / 2, 'y': size[1] / 2, 'deltaX': 0, 'deltaY': delta}, timeout=5)
+            'type': 'mouseWheel', 'x': x, 'y': y, 'deltaX': 0, 'deltaY': delta}, timeout=5)
         await asyncio.sleep(0.3)
+        if target.get('found') and not target.get('isDoc') and target.get('canMove'):
+            moved = await self.call(SCROLL_FALLBACK_JS, delta, target.get('scrollTop', 0), 'step')
+            if moved:
+                await asyncio.sleep(0.2)
 
     async def back(self):
         """Go back one history entry; False when this is the tab's first page."""

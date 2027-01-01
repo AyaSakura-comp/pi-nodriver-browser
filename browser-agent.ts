@@ -184,7 +184,7 @@ Reply with JSON only, no other text: one action object, or an array of actions t
 {"action":"select","ref":"e7","option":"visible option text"}
 {"action":"press","key":"Enter"}  (Enter, Escape, Tab, ArrowDown, PageDown)
 {"action":"more"}  (the next part of a long page)
-{"action":"scroll","direction":"down"}  (only to make a page load more items; it never shows text that "more" does not)
+{"action":"scroll","direction":"down"}  (only to make a page load more items; add "ref":"eN" to scroll a specific pane when several panes are open; never shows text that "more" does not)
 {"action":"back"}
 {"action":"google","query":"keywords"}  (Google search: only to find a site, or when this site is wrong or broken)
 {"action":"open","url":"https://..."}  (a URL from the goal or a site's home page; for a page that a listed link leads to, click the link instead of writing its address)
@@ -1150,7 +1150,7 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
         // "dialog":"ok" is taken only for the action a confirm box was just answered Cancel for.
         const okDialog = /^(ok|accept|yes|true)$/i.test(String(action.dialog ?? "")) && !!confirmBox
           && confirmBox.ref === ref && confirmBox.state === view.state();
-        if (kind === "click" || kind === "type" || kind === "select" || kind === "upload") {
+        if (kind === "click" || kind === "type" || kind === "select" || kind === "upload" || (kind === "scroll" && ref)) {
           if (!line) {
             fail(`${ref || "(no ref)"} is not on the current page (a ref works only on the page it was listed for).`, `${kind} ${ref} → not on the page`);
             break;
@@ -1207,8 +1207,8 @@ export async function runBrowserTask(options: TaskOptions): Promise<TaskResult> 
           label = `⌨️ press ${action.key ?? "Enter"}`;
         } else if (kind === "scroll") {
           const direction = ["down", "up", "top", "bottom"].includes(String(action.direction)) ? String(action.direction) : "down";
-          command = `scroll ${direction}`;
-          label = `📜 scroll ${direction}`;
+          command = ref ? `scroll ${direction} ${ref}` : `scroll ${direction}`;
+          label = ref ? `📜 scroll ${direction} on ${name}` : `📜 scroll ${direction}`;
         } else if (kind === "more") {
           label = "📄 more";
         } else if (kind === "back") {
